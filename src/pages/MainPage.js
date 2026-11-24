@@ -17,10 +17,17 @@ const parseDateString = (dateString) => {
     return new Date(str);
   }
 
+  // 💡 사파리 호환: YYYY-MM-DD HH:mm:ss 또는 YYYY.MM.DD HH:mm:ss 형태 안전 파싱
+  const dateTimeMatch = str.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:\s+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?$/);
+  if (dateTimeMatch) {
+    const [, y, m, d, hh = 0, mm = 0, ss = 0] = dateTimeMatch;
+    return new Date(parseInt(y, 10), parseInt(m, 10) - 1, parseInt(d, 10), parseInt(hh, 10), parseInt(mm, 10), parseInt(ss, 10));
+  }
+
   const parts = str.split(/[/.]/);
   if (parts.length === 3) {
     const [year, month, day] = parts;
-    return new Date(`${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`);
+    return new Date(`${year.trim()}-${month.trim().padStart(2, '0')}-${day.trim().padStart(2, '0')}`);
   }
 
   const koreanMatch = str.match(/(\d+)월\s*(\d+)일/);
@@ -38,7 +45,9 @@ const parseDateString = (dateString) => {
     return new Date(y, m, day);
   }
 
-  const fallback = new Date(str);
+  // 사파리는 공백이 섞인 ISO 문자열을 Invalid Date로 처리하므로 T 치환
+  const safeStr = str.replace(' ', 'T');
+  const fallback = new Date(safeStr);
   return isNaN(fallback.getTime()) ? null : fallback;
 };
 
@@ -215,11 +224,24 @@ const renderStatusCell = (status, isHistoryLog = false) => {
   let textClass = styles.statusAvailableText;
   let label = '대여 가능';
 
-  if (['대여중', '대여신청', '사용중'].includes(clean)) {
+  // 1) 사용불가 / 대여불가 / 폐기 / 분실 / 고장 (히스토리와 마스터 공통: 빨간 점 '사용불가')
+  if (clean.includes('사용불가') || clean.includes('대여불가') || clean.includes('고장') || clean.includes('폐기') || clean.includes('분실')) {
+    dotClass = styles.dotRed;
+    textClass = styles.statusDisabledText;
+    label = '사용불가';
+  }
+  // 2) 대여중 / 대여신청 / 사용중
+  else if (['대여중', '대여신청', '사용중', '대여중/신청', '대여중(신청됨)'].includes(clean)) {
     dotClass = styles.dotYellow;
     textClass = styles.statusInUseText;
-    label = clean === '대여신청' ? '대여신청' : '대여중 (신청됨)';
-  } else if (['대여가능', '사용가능', '반납완료', '반납완료됨'].includes(clean)) {
+    if (isHistoryLog) {
+      label = clean === '대여신청' ? '대여신청' : '대여중';
+    } else {
+      label = clean === '대여신청' ? '대여신청' : '대여중 (신청됨)';
+    }
+  }
+  // 3) 반납완료 (히스토리에서는 파란 점 '반납완료', 마스터에서는 초록 점 '대여 가능')
+  else if (['반납완료', '반납완료됨', '반납'].includes(clean)) {
     if (isHistoryLog) {
       dotClass = styles.dotBlue;
       textClass = styles.statusReturnedText;
@@ -229,10 +251,18 @@ const renderStatusCell = (status, isHistoryLog = false) => {
       textClass = styles.statusAvailableText;
       label = '대여 가능';
     }
-  } else if (clean.includes('사용불가') || clean.includes('대여불가') || clean.includes('고장') || clean.includes('폐기')) {
-    dotClass = styles.dotRed;
-    textClass = styles.statusDisabledText;
-    label = '사용불가';
+  }
+  // 4) 대여가능 / 사용가능 / 신규등록 (초록 점)
+  else if (['대여가능', '사용가능', '신규등록', '신규장비등록'].includes(clean)) {
+    dotClass = styles.dotGreen;
+    textClass = styles.statusAvailableText;
+    label = '대여 가능';
+  }
+  // 5) 기타
+  else {
+    dotClass = isHistoryLog ? styles.dotBlue : styles.dotGreen;
+    textClass = styles.statusAvailableText;
+    label = status.toString().trim();
   }
 
   return (
@@ -295,51 +325,136 @@ const EquipmentList = React.memo(({ equipments, selectedEquipments, onEquipmentT
       return cleanItemSerial === cleanSerial && hasInfo;
     });
 
-    // 2. 그룹화 (대여담당자, 시작일, 비고 기준) - 한 대여건에 여러 행이 쌓이는 경우 처리
+    // 2. 스마트 그룹화: 담당자 공백 및 동일 시작일/파트너 건 안전 병합
     const groups = {};
     historyRows.forEach(item => {
       const assignee = (item['대여담당자'] || item.assignee || '').toString().trim();
       const startDate = (item['시작일'] || item.startDate || '').toString().trim();
-      
-      const memoKey = ['비고', 'memo'].find(k => item[k]) || '비고';
-      const memo = (item[memoKey] || '').toString().trim();
       const status = (item['대여가능여부'] || item.status || '').toString().trim();
+      const partner = (item['파트너명'] || item.partnerName || '').toString().trim();
       
-      const key = `${assignee}_${startDate}_${memo}`;
+      // 날짜 정규화로 포맷 차이(2025/7/10 vs 2025/07/10) 흡수
+      const parsedStart = parseDateString(startDate);
+      const normalizedDate = parsedStart ? formatDateToYYYYMMDD(parsedStart) : startDate;
+
+      // 💡 스마트 키 탐색: 같은 시작일을 가진 기존 그룹 중 담당자가 비어있거나 동일한 건이 있으면 병합
+      let matchedKey = null;
+      for (const k of Object.keys(groups)) {
+        const g = groups[k];
+        if (normalizedDate && g._normalizedDate === normalizedDate) {
+          const gAssignee = (g['대여담당자'] || g.assignee || '').toString().trim();
+          const gPartner = (g['파트너명'] || g.partnerName || '').toString().trim();
+          // 담당자가 같거나 둘 중 하나가 비어있는 경우, 또는 파트너사가 같은 경우 동일 대여건으로 병합
+          if (!gAssignee || !assignee || gAssignee === assignee || (gPartner && partner && gPartner === partner)) {
+            matchedKey = k;
+            break;
+          }
+        }
+      }
+
+      const key = matchedKey || `${assignee || '미지정'}_${normalizedDate || '날짜미지정'}_${groups[matchedKey] ? Object.keys(groups).length : ''}`;
       
       if (!groups[key]) {
         groups[key] = {
           ...item,
+          _normalizedDate: normalizedDate,
           maxIndex: item.originalIndex || 0,
           allStatuses: [status]
         };
       } else {
-        // 데이터 병합: 그룹 내 다른 행에 정보가 있다면 채워넣음 (예: 파트너명 누락 방지)
+        // 데이터 병합: 빈 칸 정보 채우기 (예: 담당자명, 파트너명 보완)
         Object.keys(item).forEach(k => {
           if (!groups[key][k] && item[k]) {
             groups[key][k] = item[k];
           }
         });
+        if (!groups[key]['대여담당자'] && assignee) {
+          groups[key]['대여담당자'] = assignee;
+          groups[key].assignee = assignee;
+        }
         groups[key].maxIndex = Math.max(groups[key].maxIndex || 0, item.originalIndex || 0);
         groups[key].allStatuses.push(status);
       }
     });
 
-    // 3. 그룹별 최종 상태 결정 및 변환
-    const groupedHistory = Object.values(groups).map(group => {
-      const isCompleted = group.allStatuses.includes('반납완료');
+    // 3. 그룹별 최종 상태 결정 및 변환 (대여가능 / 사용불가 / 반납완료 / 대여중 정확 판별)
+    let groupedHistory = Object.values(groups).map(group => {
+      const allStatusStrs = group.allStatuses.map(s => (s || '').toString().trim().replace(/\s+/g, ''));
+      const latestRaw = (group.allStatuses[group.allStatuses.length - 1] || '').toString().trim().replace(/\s+/g, '');
+
+      let finalStatus = '대여가능';
+
+      // 1) 사용불가 / 대여불가 / 폐기 / 분실 / 고장 판별 (최우선: 장비 분실/폐기 상태 보존)
+      const isDisabled = allStatusStrs.some(s => s.includes('사용불가') || s.includes('대여불가') || s.includes('고장') || s.includes('폐기') || s.includes('분실'));
+      if (isDisabled) {
+        finalStatus = '사용불가';
+      }
+      // 2) 반납완료 판별
+      else if (allStatusStrs.some(s => s.includes('반납완료') || s.includes('반납'))) {
+        finalStatus = '반납완료';
+      }
+      // 3) 대여신청 판별
+      else if (latestRaw === '대여신청') {
+        finalStatus = '대여신청';
+      }
+      // 4) 대여중 / 사용중 판별
+      else if (latestRaw === '대여중' || latestRaw === '사용중' || latestRaw === '대여중/신청') {
+        finalStatus = '대여중';
+      }
+      // 5) 대여가능 / 사용가능 / 신규등록 판별 (절대 대여중으로 왜곡되지 않음)
+      else if (latestRaw === '대여가능' || latestRaw === '사용가능' || latestRaw.includes('등록') || latestRaw === '') {
+        finalStatus = '대여가능';
+      } else {
+        finalStatus = latestRaw;
+      }
+
       return {
         ...group,
-        finalStatus: isCompleted ? '반납완료' : '대여중/신청'
+        finalStatus,
+        _parsedDate: parseDateString(group['시작일'] || group.startDate || '')
       };
     });
 
-    // 4. 날짜 기준 정렬 (최신건이 맨 위에 오도록 -> 내림차순 정렬)
-    const sortedHistory = groupedHistory.sort((a, b) => {
-      const dateA = parseDateString(a['시작일'] || a.startDate || '');
-      const dateB = parseDateString(b['시작일'] || b.startDate || '');
+    // 💡 4. 단일 활성 대여건 보장 원칙 (물리적 장비 법칙 적용):
+    // 시트 아래쪽 줄에서 발생한 가장 최근 대여건 단 1개만 실제 '대여중/신청'으로 인정!
+    // 과거 건에 남아있는 미반납 '대여중' 뒤에 새로운 대여나 반납, 폐기 이력이 존재한다면 과거 건은 '반납완료'로 자동 정제.
+    // (단, '사용불가'나 '대여가능'은 폐기/등록 이력이므로 상태를 그대로 보존)
+    const sortedByLatest = [...groupedHistory].sort((a, b) => {
+      const dateA = a._parsedDate ? a._parsedDate.getTime() : 0;
+      const dateB = b._parsedDate ? b._parsedDate.getTime() : 0;
+      if (dateB !== dateA) return dateB - dateA;
+      return (b.maxIndex || 0) - (a.maxIndex || 0);
+    });
 
-      if (!dateA && !dateB) return 0;
+    let foundLatestActive = false;
+    sortedByLatest.forEach(item => {
+      const clean = (item.finalStatus || '').toString().trim().replace(/\s+/g, '');
+      const isAct = ['대여중', '대여신청', '사용중', '대여중/신청', '대여중(신청됨)'].includes(clean);
+      if (isAct) {
+        if (!foundLatestActive) {
+          foundLatestActive = true; // 가장 최신 활성 건 1개만 유지
+        } else {
+          // 이전 과거 건에 남아있는 유령 '대여중'은 반납완료로 자동 정제
+          item.finalStatus = '반납완료';
+        }
+      }
+    });
+
+    // 5. 정렬: 현재 진행 중인 대여건(대여중/대여신청) 무조건 최상단 배치 -> 그 다음 최신 시작일순
+    const sortedHistory = groupedHistory.sort((a, b) => {
+      const aClean = (a.finalStatus || '').toString().trim().replace(/\s+/g, '');
+      const bClean = (b.finalStatus || '').toString().trim().replace(/\s+/g, '');
+      const aActive = ['대여중', '대여신청', '사용중', '대여중/신청', '대여중(신청됨)'].includes(aClean);
+      const bActive = ['대여중', '대여신청', '사용중', '대여중/신청', '대여중(신청됨)'].includes(bClean);
+
+      // 진행 건이 완료 건보다 무조건 위로
+      if (aActive && !bActive) return -1;
+      if (!aActive && bActive) return 1;
+
+      const dateA = a._parsedDate;
+      const dateB = b._parsedDate;
+
+      if (!dateA && !dateB) return (b.maxIndex || 0) - (a.maxIndex || 0);
       if (!dateA) return 1;
       if (!dateB) return -1;
 
@@ -673,14 +788,20 @@ const EquipmentList = React.memo(({ equipments, selectedEquipments, onEquipmentT
                                   const memoKey = ['비고', 'memo', '메모'].find(k => historyItem[k]) || '비고';
                                   const memo = (historyItem[memoKey] || '').toString().trim();
 
-                                  const isCurrentActive = ['대여중', '대여신청', '사용중'].includes((historyItem.finalStatus || '').toString().trim().replace(/\s+/g, ''));
+                                  const statusClean = (historyItem.finalStatus || '').toString().trim().replace(/\s+/g, '');
+                                  const isCurrentActive = ['대여중', '대여신청', '사용중', '대여중/신청', '대여중(신청됨)'].includes(statusClean);
+                                  const isDisabledItem = statusClean.includes('사용불가') || statusClean.includes('대여불가') || statusClean.includes('폐기') || statusClean.includes('분실') || statusClean.includes('고장');
 
                                   return (
                                     <div key={`${eq.id}-history-${idx}`} className={styles.timelineItem}>
-                                      <div className={`${styles.timelineNode} ${isCurrentActive ? styles.timelineNodeInUse : ''}`} />
+                                      <div className={`${styles.timelineNode} ${isCurrentActive ? styles.timelineNodeInUse : (isDisabledItem ? styles.dotRed : '')}`} />
                                       <div
                                         className={styles.timelineContent}
-                                        style={isCurrentActive ? { borderColor: '#fde68a', background: '#fffbeb' } : {}}
+                                        style={
+                                          isCurrentActive
+                                            ? { borderColor: '#fde68a', background: '#fffbeb' }
+                                            : (isDisabledItem ? { borderColor: '#fca5a5', background: '#fef2f2' } : {})
+                                        }
                                       >
                                         <div className={styles.timelineHeader}>
                                           {renderStatusCell(historyItem.finalStatus, true)}
@@ -862,6 +983,9 @@ const isAvailableStatus = (status) => {
 // ----------------------------------------------------------------
 
 const MainPage = ({ user, onLogout }) => {
+  // 💡 stunnmsc@gmail.com 계정: 타 담당자의 대여 품목도 반납할 수 있는 관리자 권한 부여
+  const userEmail = (user?.email || '').toLowerCase().trim();
+  const isSuperAdmin = userEmail.includes('stunnmsc@gmail');
   const [myDemos, setMyDemos] = useState([]);
   const [allAssigneeDemos, setAllAssigneeDemos] = useState([]); // 모든 담당자별 데모 현황
   const [currentAssigneeIndex, setCurrentAssigneeIndex] = useState(0); // 현재 보여주는 담당자 인덱스
@@ -893,6 +1017,8 @@ const MainPage = ({ user, onLogout }) => {
   const [selectedEquipments, setSelectedEquipments] = useState([]); // State for selected equipments
   const [selectedDemos, setSelectedDemos] = useState([]); // State for selected demos to return
   const [isReturning, setIsReturning] = useState(false); // 반납 진행 중 상태
+  const [qrReturnTarget, setQrReturnTarget] = useState(null); // 💡 사파리 네이티브 confirm 차단 방지용 모달 상태
+  const [qrReturnLoading, setQrReturnLoading] = useState(false);
   const [returnLogs, setReturnLogs] = useState([]); // 반납 진행 로그
   // const [excelImage, setExcelImage] = useState(null); // State for Excel image preview (no longer needed for direct PDF export)
   const [showApplicationForm, setShowApplicationForm] = useState(false); // State for showing application form
@@ -1087,18 +1213,14 @@ const MainPage = ({ user, onLogout }) => {
         // URL에서 QR 파라미터 즉시 제거하여 중복 스캔 방지
         window.history.replaceState(null, '', window.location.pathname);
       } else if (action === 'return') {
-        if (['대여중', '대여신청', '사용중'].includes(cleanStatus)) {
-          const confirmReturn = window.confirm(`📦 [장비 반납 확인]\n\n장비명: ${targetEq.name}\n시리얼: ${targetEq.serial}\n\n이 장비를 반납 완료 처리하시겠습니까?`);
-          if (confirmReturn) {
-            returnEquipment(targetEq).then(() => {
-              alert(`✅ ${targetEq.name} (${targetEq.serial}) 반납 처리가 완료되었습니다.`);
-              window.location.href = window.location.pathname;
-            }).catch(err => alert(`반납 실패: ${err.message}`));
-          }
+        const isCurrentlyInUse = ['대여중', '대여신청', '사용중', '대여중/신청', '대여중(신청됨)'].includes(cleanStatus);
+        if (isCurrentlyInUse) {
+          // 💡 사파리 confirm 차단 방지: React 인앱 모달을 띄워 사용자 명시 터치로 안전하게 반납 처리
+          setQrReturnTarget(targetEq);
         } else {
           alert(`ℹ️ 이미 반납 완료되어 보관 중인 장비입니다.`);
+          window.history.replaceState(null, '', window.location.pathname);
         }
-        window.history.replaceState(null, '', window.location.pathname);
       }
     } else {
       // 🎯 CASE 2: 장비를 아직 못 찾은 경우
@@ -1672,9 +1794,10 @@ const MainPage = ({ user, onLogout }) => {
           .find(eq => {
             const assignee = (eq.assignee || eq['대여담당자'] || '').toString().trim();
             const status = (eq.status || eq['대여가능여부'] || '').toString().trim();
-            const isMyEquipment = assignee === user.name;
+            const isTargetAssignee = demo.assignee ? (assignee === demo.assignee) : true;
+            const canAccess = isSuperAdmin || (assignee === user.name);
             const isActive = status === '대여신청' || status === '대여중' || status === '사용중';
-            return isMyEquipment && isActive;
+            return canAccess && isActive && (isSuperAdmin ? (isTargetAssignee || true) : true);
           });
 
         if (!fullEquipmentData) {
@@ -1798,12 +1921,13 @@ const MainPage = ({ user, onLogout }) => {
           .find(eq => {
             const assignee = (eq.assignee || eq['대여담당자'] || '').toString().trim();
             const status = (eq.status || eq['대여가능여부'] || '').toString().trim();
-            const isMyEquipment = assignee === user.name;
+            const isTargetAssignee = returnedDemo.assignee ? (assignee === returnedDemo.assignee) : true;
+            const canAccess = isSuperAdmin || (assignee === user.name);
             const isActive = status === '대여신청' || status === '대여중' || status === '사용중';
 
-            console.log(`체크: ${eq.name} / 담당자:${assignee} / 상태:${status} / 매칭:${isMyEquipment && isActive}`);
+            console.log(`체크: ${eq.name} / 담당자:${assignee} / 상태:${status} / 매칭:${canAccess && isActive}`);
 
-            return isMyEquipment && isActive;
+            return canAccess && isActive && (isSuperAdmin ? (isTargetAssignee || true) : true);
           });
 
         if (!fullEquipmentData) {
@@ -2730,7 +2854,8 @@ const MainPage = ({ user, onLogout }) => {
                 };
                 const userBaseName = getAssigneeBaseName(userName);
                 const isCurrentUser = currentAssignee === userBaseName;
-                return isCurrentUser ? '내 데모 현황' : `${currentAssignee}님의 데모 현황`;
+                if (isCurrentUser) return '내 데모 현황';
+                return isSuperAdmin ? `${currentAssignee}님의 데모 현황 (관리자 반납 가능)` : `${currentAssignee}님의 데모 현황`;
               })()}
             </h2>
             <button
@@ -2792,6 +2917,7 @@ const MainPage = ({ user, onLogout }) => {
                   };
                   const userBaseName = getAssigneeBaseName(userName);
                   const isCurrentUser = currentAssignee === userBaseName || !currentAssignee;
+                  const canReturn = isCurrentUser || isSuperAdmin;
 
                   return currentDemos.length > 0 ? (
                     <MyDemoList
@@ -2800,7 +2926,7 @@ const MainPage = ({ user, onLogout }) => {
                       selectedDemos={selectedDemos}
                       onDemoToggle={handleDemoToggle}
                       onSelectAll={handleSelectAllDemos}
-                      isCurrentUser={isCurrentUser}
+                      isCurrentUser={canReturn}
                     />
                   ) : (
                     <p className={styles.noData}>현재 대여 중인 장비가 없습니다.</p>
@@ -2822,8 +2948,9 @@ const MainPage = ({ user, onLogout }) => {
                 };
                 const userBaseName = getAssigneeBaseName(userName);
                 const isCurrentUser = currentAssignee === userBaseName || !currentAssignee;
+                const canReturn = isCurrentUser || isSuperAdmin;
 
-                return currentDemos.length > 0 && !isMyDemosFolded && isCurrentUser ? (
+                return currentDemos.length > 0 && !isMyDemosFolded && canReturn ? (
                   <div style={{ marginTop: '12px', display: 'flex', gap: '8px', alignItems: 'center' }}>
                     <button
                       onClick={handleBulkReturn}
@@ -3018,6 +3145,101 @@ const MainPage = ({ user, onLogout }) => {
                     }}
                   />
                 )}
+              </div>
+            )}
+
+            {/* 📱 사파리/모바일 호환 QR 반납 확인 전용 인앱 모달 */}
+            {qrReturnTarget && (
+              <div style={{
+                position: 'fixed',
+                top: 0,
+                left: 0,
+                right: 0,
+                bottom: 0,
+                backgroundColor: 'rgba(15, 23, 42, 0.65)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                zIndex: 9999,
+                padding: '16px',
+                backdropFilter: 'blur(3px)'
+              }}>
+                <div style={{
+                  background: '#ffffff',
+                  borderRadius: '16px',
+                  padding: '24px',
+                  maxWidth: '380px',
+                  width: '100%',
+                  boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.2), 0 10px 10px -5px rgba(0, 0, 0, 0.04)',
+                  textAlign: 'center'
+                }}>
+                  <div style={{ fontSize: '42px', marginBottom: '12px' }}>📦</div>
+                  <h3 style={{ fontSize: '18px', fontWeight: '800', color: '#0f172a', margin: '0 0 8px 0' }}>
+                    장비 반납 확인
+                  </h3>
+                  <p style={{ fontSize: '13px', color: '#475569', margin: '0 0 16px 0', lineHeight: '1.5' }}>
+                    아래 장비의 대여를 종료하고<br />
+                    <strong>반납 완료</strong> 처리하시겠습니까?
+                  </p>
+                  <div style={{ background: '#f8fafc', borderRadius: '10px', padding: '12px', border: '1px solid #e2e8f0', marginBottom: '20px', textAlign: 'left' }}>
+                    <div style={{ fontSize: '13px', fontWeight: '700', color: '#1e293b', marginBottom: '4px' }}>
+                      {qrReturnTarget.name}
+                    </div>
+                    <div style={{ fontSize: '12px', color: '#64748b', fontFamily: 'monospace' }}>
+                      S/N: {qrReturnTarget.serial || qrReturnTarget.serialNumber}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: '8px' }}>
+                    <button
+                      disabled={qrReturnLoading}
+                      onClick={() => {
+                        setQrReturnTarget(null);
+                        window.history.replaceState(null, '', window.location.pathname);
+                      }}
+                      style={{
+                        flex: 1,
+                        padding: '12px',
+                        borderRadius: '8px',
+                        border: '1px solid #cbd5e1',
+                        background: '#f1f5f9',
+                        color: '#475569',
+                        fontSize: '14px',
+                        fontWeight: '600',
+                        cursor: 'pointer'
+                      }}
+                    >
+                      취소
+                    </button>
+                    <button
+                      disabled={qrReturnLoading}
+                      onClick={async () => {
+                        setQrReturnLoading(true);
+                        try {
+                          await returnEquipment(qrReturnTarget);
+                          alert(`✅ ${qrReturnTarget.name} (${qrReturnTarget.serial}) 반납 처리가 완료되었습니다.`);
+                          window.location.href = window.location.pathname;
+                        } catch (err) {
+                          alert(`반납 실패: ${err.message}`);
+                          setQrReturnLoading(false);
+                        }
+                      }}
+                      style={{
+                        flex: 1.3,
+                        padding: '12px',
+                        borderRadius: '8px',
+                        border: 'none',
+                        background: '#2563eb',
+                        color: '#ffffff',
+                        fontSize: '14px',
+                        fontWeight: '700',
+                        cursor: qrReturnLoading ? 'not-allowed' : 'pointer',
+                        opacity: qrReturnLoading ? 0.7 : 1
+                      }}
+                    >
+                      {qrReturnLoading ? '처리 중...' : '🔴 반납 완료'}
+                    </button>
+                  </div>
+                </div>
               </div>
             )}
 

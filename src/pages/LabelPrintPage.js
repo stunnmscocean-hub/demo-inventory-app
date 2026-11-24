@@ -244,7 +244,7 @@ const LabelPrintPage = () => {
       const count = item.qty || 1;
       const clean = (item.serial || '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
       const matched = equipmentLookupMap.get(clean);
-      
+
       // 💡 대기열에 담긴 후 데이터가 비동기로 로드되었더라도 실시간 최신 장비명 반영
       const customName = customNameMap[item.serial];
       const liveName = customName || (matched ? matched.name : '') || (item.name && item.name !== '신규 등록 제품' ? item.name : '') || (matched ? matched.name : '신규 등록 제품');
@@ -365,10 +365,15 @@ const LabelPrintPage = () => {
             border-radius: 0 !important;
             box-shadow: none !important;
             margin: 0 !important;
-            padding: 3.5mm 4.5mm !important;
             box-sizing: border-box !important;
             overflow: hidden !important;
             background: #fff !important;
+          }
+          .label-card.label-qr-card {
+            padding: 1.0mm 1.5mm !important;
+          }
+          .label-card.label-barcode-card {
+            padding: 1.5mm 3.0mm !important;
           }
           .label-card.blank-slot {
             visibility: hidden !important;
@@ -414,10 +419,11 @@ const LabelPrintPage = () => {
             padding: 10px 0;
           }
 
-          /* A4 폼텍 화면 스타일 */
+          /* A4 폼텍 화면 스타일: 실물 88.9mm x 52mm 규격 1:1 매칭 */
           .label-page {
             display: grid;
-            grid-template-columns: repeat(2, 1fr);
+            grid-template-columns: repeat(2, 88.9mm);
+            justify-content: center;
             gap: 12px;
             margin-bottom: 28px;
             padding: 16px;
@@ -427,13 +433,19 @@ const LabelPrintPage = () => {
             box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.04);
           }
           .label-card {
+            width: 88.9mm;
+            height: 52mm;
             border: 1px solid #cbd5e1;
-            border-radius: 8px;
-            padding: 12px 14px;
+            border-radius: 6px;
             background: #ffffff;
-            min-height: 160px;
             box-sizing: border-box;
             transition: box-shadow 0.15s ease;
+          }
+          .label-card.label-qr-card {
+            padding: 1.0mm 1.5mm;
+          }
+          .label-card.label-barcode-card {
+            padding: 1.5mm 3.0mm;
           }
           .label-card:hover {
             box-shadow: 0 4px 10px rgba(0, 0, 0, 0.06);
@@ -796,18 +808,18 @@ const LabelPrintPage = () => {
                       const name = slot.name || '미등록 장비';
                       const applyUrl = `${domain}/?action=apply&serial=${encodeURIComponent(serial)}`;
                       const returnUrl = `${domain}/?action=return&serial=${encodeURIComponent(serial)}`;
-                      const applyQr = `https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(applyUrl)}`;
-                      const returnQr = `https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(returnUrl)}`;
+                      const applyQr = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(applyUrl)}`;
+                      const returnQr = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(returnUrl)}`;
 
                       return slot.type === 'barcode' ? (
-                        /* 📊 [A4 바코드 라벨 전용: Python generate_labels.py 규격 100% 동일] */
+                        /* 📊 [A4 바코드 라벨 전용: 여백 최소화 & 글자/바코드 확대] */
                         <div
                           key={slot.uniqueKey || slotIdx}
                           className="label-card label-barcode-card"
                           style={{
                             width: '88.9mm',
                             height: '52mm',
-                            padding: '3.5mm 10mm',
+                            padding: '2.0mm 4.0mm',
                             boxSizing: 'border-box',
                             display: 'flex',
                             flexDirection: 'column',
@@ -816,26 +828,26 @@ const LabelPrintPage = () => {
                             background: '#ffffff'
                           }}
                         >
-                          {/* 0. Logo and Header (8mm logo + 8pt text) */}
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '2mm', marginBottom: '3.5mm' }}>
+                          {/* 0. Logo and Header (9mm logo + 9pt text) */}
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '2mm', marginBottom: '2.5mm' }}>
                             <img
                               src="/logo_ocean.png"
                               alt="Logo"
-                              style={{ width: '8mm', height: '8mm', objectFit: 'contain' }}
+                              style={{ width: '9mm', height: '9mm', objectFit: 'contain' }}
                               onError={(e) => { e.target.style.display = 'none'; }}
                             />
-                            <span style={{ fontSize: '8pt', color: '#000000', fontWeight: '400', whiteSpace: 'nowrap' }}>
+                            <span style={{ fontSize: '9pt', color: '#000000', fontWeight: '600', whiteSpace: 'nowrap' }}>
                               오우션테크놀러지 Demo Device (02-2188-7737)
                             </span>
                           </div>
 
-                          {/* 1. Product Name (10pt regular/bold black) */}
+                          {/* 1. Product Name (13pt bold black) */}
                           <div style={{
-                            fontSize: '10pt',
-                            fontWeight: '600',
+                            fontSize: '13pt',
+                            fontWeight: '700',
                             color: '#000000',
                             lineHeight: '1.2',
-                            marginBottom: '2.5mm',
+                            marginBottom: '2mm',
                             whiteSpace: 'nowrap',
                             overflow: 'hidden',
                             textOverflow: 'ellipsis'
@@ -843,12 +855,12 @@ const LabelPrintPage = () => {
                             {name}
                           </div>
 
-                          {/* 2. Serial Number (10pt, S/N: + alphabet highlighted) */}
+                          {/* 2. Serial Number (11pt, S/N: + alphabet highlighted) */}
                           <div style={{
-                            fontSize: '10pt',
+                            fontSize: '11pt',
                             color: '#000000',
-                            fontWeight: '400',
-                            marginBottom: '3mm',
+                            fontWeight: '600',
+                            marginBottom: '2.5mm',
                             display: 'flex',
                             alignItems: 'center'
                           }}>
@@ -856,25 +868,25 @@ const LabelPrintPage = () => {
                             {formatSerial(serial)}
                           </div>
 
-                          {/* 3. Barcode (Left-aligned, height 13mm, barWidth 1.1) */}
-                          <div style={{ marginTop: 'auto', marginBottom: '1.5mm', display: 'flex', justifyContent: 'flex-start' }}>
+                          {/* 3. Barcode (Left-aligned, height 52px, barWidth 1.25) */}
+                          <div style={{ marginTop: 'auto', marginBottom: '1mm', display: 'flex', justifyContent: 'flex-start' }}>
                             <BarcodeSvg
                               value={serial}
-                              width={1.1}
-                              height={46}
+                              width={1.25}
+                              height={52}
                               displayValue={false}
                             />
                           </div>
                         </div>
                       ) : (
-                        /* 📱 [A4 듀얼 QR 라벨 전용: QrPrintPage.js 규격 100% 동일] */
+                        /* 📱 [A4 듀얼 QR 라벨 전용: 여백 완전 제거 & QR 124px 극대화] */
                         <div
                           key={slot.uniqueKey || slotIdx}
                           className="label-card label-qr-card"
                           style={{
                             width: '88.9mm',
                             height: '52mm',
-                            padding: '3.5mm 4.5mm',
+                            padding: '1.0mm 1.5mm',
                             boxSizing: 'border-box',
                             display: 'flex',
                             flexDirection: 'column',
@@ -883,44 +895,46 @@ const LabelPrintPage = () => {
                             background: '#ffffff'
                           }}
                         >
-                          {/* 0. 헤더: 회사명 & 연락처 (하단 구분선) */}
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid #e2e8f0', paddingBottom: '3px', marginBottom: '4px' }}>
-                            <span style={{ fontSize: '8px', fontWeight: '700', color: '#334155' }}>
+                          {/* 0. 헤더: 회사명 & 연락처 */}
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1.5px solid #cbd5e1', paddingBottom: '1.5px', marginBottom: '1.5px' }}>
+                            <span style={{ fontSize: '10px', fontWeight: '800', color: '#1e293b' }}>
                               오우션테크놀러지 Demo Device
                             </span>
-                            <span style={{ fontSize: '7.5px', color: '#64748b' }}>
+                            <span style={{ fontSize: '9.5px', color: '#475569', fontWeight: '700' }}>
                               02-2188-7737
                             </span>
                           </div>
 
-                          {/* 1. 상단: 장비명 + 시리얼 */}
-                          <div style={{ marginBottom: '4px' }}>
-                            <div style={{ fontSize: '12px', fontWeight: '800', color: '#0f172a', lineHeight: '1.25', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          {/* 1. 상단: 장비명 + 시리얼 (가독성 극대화) */}
+                          <div style={{ marginBottom: '1px' }}>
+                            <div style={{ fontSize: '15.5px', fontWeight: '900', color: '#0f172a', lineHeight: '1.15', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                               {name}
                             </div>
-                            <div style={{ fontSize: '10.5px', color: '#334155', fontWeight: '700', fontFamily: "'Inter', monospace", marginTop: '2px' }}>
+                            <div style={{ fontSize: '13px', color: '#334155', fontWeight: '700', fontFamily: "'Inter', monospace", marginTop: '1px' }}>
                               S/N: {formatSerial(serial)}
                             </div>
                           </div>
 
-                          {/* 2. 하단: 듀얼 QR (대여신청 + 반납처리) */}
-                          <div style={{ display: 'flex', gap: '8px', alignItems: 'center', justifyContent: 'space-around', flex: 1 }}>
+                          {/* 2. 하단: 듀얼 QR (최대 확대: 124px 고화질 & 여백 제로화) */}
+                          <div style={{ display: 'flex', gap: '4px', alignItems: 'center', justifyContent: 'space-between', flex: 1, paddingBottom: '0' }}>
                             {/* 대여 신청 QR */}
-                            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+                            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', flex: 1 }}>
                               <span style={{
-                                fontSize: '8px', fontWeight: '800', color: '#fff', background: '#2563eb',
-                                padding: '1.5px 6px', borderRadius: '3px', marginBottom: '3px', letterSpacing: '-0.3px'
+                                width: '92%', textAlign: 'center', boxSizing: 'border-box',
+                                fontSize: '10px', fontWeight: '800', color: '#fff', background: '#2563eb',
+                                padding: '2px 0', borderRadius: '3px', marginBottom: '1.5px', letterSpacing: '-0.3px'
                               }}>🔵 대여 신청</span>
-                              <img src={applyQr} alt="신청" style={{ width: '92px', height: '92px', border: '1px solid #94a3b8', borderRadius: '4px', background: '#fff' }} />
+                              <img src={applyQr} alt="신청" style={{ width: '124px', height: '124px', border: '1px solid #94a3b8', borderRadius: '4px', background: '#fff' }} />
                             </div>
 
                             {/* 반납 처리 QR */}
-                            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+                            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', flex: 1 }}>
                               <span style={{
-                                fontSize: '8px', fontWeight: '800', color: '#fff', background: '#dc2626',
-                                padding: '1.5px 6px', borderRadius: '3px', marginBottom: '3px', letterSpacing: '-0.3px'
+                                width: '92%', textAlign: 'center', boxSizing: 'border-box',
+                                fontSize: '10px', fontWeight: '800', color: '#fff', background: '#dc2626',
+                                padding: '2px 0', borderRadius: '3px', marginBottom: '1.5px', letterSpacing: '-0.3px'
                               }}>🔴 반납 처리</span>
-                              <img src={returnQr} alt="반납" style={{ width: '92px', height: '92px', border: '1px solid #94a3b8', borderRadius: '4px', background: '#fff' }} />
+                              <img src={returnQr} alt="반납" style={{ width: '124px', height: '124px', border: '1px solid #94a3b8', borderRadius: '4px', background: '#fff' }} />
                             </div>
                           </div>
                         </div>
@@ -931,7 +945,7 @@ const LabelPrintPage = () => {
               );
             })}
 
-            {/* ===== [네모닉 프린터 전용: 80mm × 80mm, 1칼럼 1줄씩 연속 출력] ===== */}
+            {/* ===== [네모닉 프린터 전용: 80mm × 80mm, 1칼럼 1줄씩 연속 출력 (1.5배 확대 및 고해상도)] ===== */}
             {paperFormat === 'nemonic_80' && targetLabelList.map((slot, labelIdx) => {
               if (slot.isBlank) return null;
 
@@ -939,8 +953,9 @@ const LabelPrintPage = () => {
               const name = slot.name || '미등록 장비';
               const applyUrl = `${domain}/?action=apply&serial=${encodeURIComponent(serial)}`;
               const returnUrl = `${domain}/?action=return&serial=${encodeURIComponent(serial)}`;
-              const applyQr = `https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(applyUrl)}`;
-              const returnQr = `https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(returnUrl)}`;
+              // ⚡ 네모닉 고해상도 출력을 위한 300x300 고화질 QR 코드 생성
+              const applyQr = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(applyUrl)}`;
+              const returnQr = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(returnUrl)}`;
 
               return (
                 <div key={slot.uniqueKey || labelIdx} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
@@ -957,19 +972,19 @@ const LabelPrintPage = () => {
                     maxWidth: '100%'
                   }}>
                     <span>🏷️ #{labelIdx + 1} ({slot.type === 'barcode' ? '바코드' : 'QR'})</span>
-                    <span style={{ fontSize: '11px', color: '#0284c7', fontWeight: '600' }}>네모닉 (80 × 80mm)</span>
+                    <span style={{ fontSize: '11px', color: '#0284c7', fontWeight: '600' }}>네모닉 (80 × 80mm · 1.5배 확대)</span>
                   </div>
 
                   {/* 80mm x 80mm 단일 라벨 페이지 (인쇄 시 1페이지 단위 출력) */}
                   <div className="label-page-nemonic">
                     {slot.type === 'barcode' ? (
-                      /* 📊 [네모닉 바코드 라벨: A4 용지때와 100% 동일한 크기로 80x80mm 안에 쏙 들어감] */
+                      /* 📊 [네모닉 바코드 라벨: 글자, 로고, 바코드 1.5배 확대 & 고해상도 최적화] */
                       <div
                         className="label-card-nemonic label-barcode-card"
                         style={{
                           width: '80mm',
                           height: '80mm',
-                          padding: '6mm 5.5mm',
+                          padding: '4mm 4mm',
                           boxSizing: 'border-box',
                           display: 'flex',
                           flexDirection: 'column',
@@ -978,26 +993,31 @@ const LabelPrintPage = () => {
                           background: '#ffffff'
                         }}
                       >
-                        {/* 0. Logo and Header (8mm logo + 8pt text: A4와 100% 동일 크기) */}
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '2mm', marginBottom: '4mm' }}>
+                        {/* 0. Logo and Header (13mm logo + '오우션테크놀러지 Demo' 다음 줄에 전화번호) */}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '3mm', marginBottom: '3mm' }}>
                           <img
                             src="/logo_ocean.png"
                             alt="Logo"
-                            style={{ width: '8mm', height: '8mm', objectFit: 'contain' }}
+                            style={{ width: '15mm', height: '15mm', objectFit: 'contain' }}
                             onError={(e) => { e.target.style.display = 'none'; }}
                           />
-                          <span style={{ fontSize: '8pt', color: '#000000', fontWeight: '400', whiteSpace: 'nowrap' }}>
-                            오우션테크놀러지 Demo Device (02-2188-7737)
-                          </span>
+                          <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
+                            <span style={{ fontSize: '14pt', color: '#000000', fontWeight: '800', lineHeight: '1.2' }}>
+                              오우션테크놀러지 Demo
+                            </span>
+                            <span style={{ fontSize: '14pt', color: '#1e293b', fontWeight: '700', lineHeight: '1.2', marginTop: '0.8mm' }}>
+                              02-2188-7737
+                            </span>
+                          </div>
                         </div>
 
-                        {/* 1. Product Name (10pt regular/bold black: A4와 100% 동일 크기) */}
+                        {/* 1. Product Name (15pt bold black: 1.5배 확대) */}
                         <div style={{
-                          fontSize: '10pt',
-                          fontWeight: '600',
+                          fontSize: '20pt',
+                          fontWeight: '700',
                           color: '#000000',
-                          lineHeight: '1.25',
-                          marginBottom: '3.5mm',
+                          lineHeight: '1.2',
+                          marginBottom: '3mm',
                           whiteSpace: 'nowrap',
                           overflow: 'hidden',
                           textOverflow: 'ellipsis'
@@ -1005,12 +1025,12 @@ const LabelPrintPage = () => {
                           {name}
                         </div>
 
-                        {/* 2. Serial Number (10pt, S/N: + alphabet highlighted: A4와 100% 동일 크기) */}
+                        {/* 2. Serial Number (14.5pt, S/N: + alphabet highlighted: 1.5배 확대) */}
                         <div style={{
-                          fontSize: '10pt',
+                          fontSize: '16pt',
                           color: '#000000',
-                          fontWeight: '400',
-                          marginBottom: '4.5mm',
+                          fontWeight: '600',
+                          marginBottom: '3mm',
                           display: 'flex',
                           alignItems: 'center'
                         }}>
@@ -1018,24 +1038,24 @@ const LabelPrintPage = () => {
                           {formatSerial(serial)}
                         </div>
 
-                        {/* 3. Barcode (Left-aligned, height 13mm/46px, barWidth 1.1: A4와 100% 동일 규격) */}
-                        <div style={{ marginTop: 'auto', marginBottom: '2.5mm', display: 'flex', justifyContent: 'flex-start' }}>
+                        {/* 3. Barcode (Left-aligned, height 66px, barWidth 1.65: 1.5배 확대) */}
+                        <div style={{ marginTop: 'auto', marginBottom: '1.5mm', display: 'flex', justifyContent: 'flex-start' }}>
                           <BarcodeSvg
                             value={serial}
-                            width={1.1}
-                            height={46}
+                            width={1.65}
+                            height={66}
                             displayValue={false}
                           />
                         </div>
                       </div>
                     ) : (
-                      /* 📱 [네모닉 듀얼 QR 라벨: A4 용지때와 100% 동일한 QR(92px) 크기로 80x80mm 안에 쏙 들어감] */
+                      /* 📱 [네모닉 듀얼 QR 라벨: 글자, 듀얼 QR(135px) 1.5배 확대 & 고해상도 최적화] */
                       <div
                         className="label-card-nemonic label-qr-card"
                         style={{
                           width: '80mm',
                           height: '80mm',
-                          padding: '5mm 5mm',
+                          padding: '3mm 3.5mm',
                           boxSizing: 'border-box',
                           display: 'flex',
                           flexDirection: 'column',
@@ -1044,44 +1064,44 @@ const LabelPrintPage = () => {
                           background: '#ffffff'
                         }}
                       >
-                        {/* 0. 헤더: 회사명 & 연락처 (A4와 100% 동일 크기) */}
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid #e2e8f0', paddingBottom: '3px', marginBottom: '3px' }}>
-                          <span style={{ fontSize: '8px', fontWeight: '700', color: '#334155' }}>
+                        {/* 0. 헤더: 회사명 & 연락처 (1.5배 확대: 11.5px / 11px) */}
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1.5px solid #cbd5e1', paddingBottom: '2.5px', marginBottom: '2.5px' }}>
+                          <span style={{ fontSize: '20px', fontWeight: '800', color: '#1e293b' }}>
                             오우션테크놀러지 Demo Device
                           </span>
-                          <span style={{ fontSize: '7.5px', color: '#64748b' }}>
+                          <span style={{ fontSize: '20px', fontWeight: '600', color: '#475569' }}>
                             02-2188-7737
                           </span>
                         </div>
 
-                        {/* 1. 상단: 장비명 + 시리얼 (A4와 100% 동일 크기) */}
-                        <div style={{ marginBottom: '4px' }}>
-                          <div style={{ fontSize: '12px', fontWeight: '800', color: '#0f172a', lineHeight: '1.25', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        {/* 1. 상단: 장비명 + 시리얼 (1.5배 확대: 16.5px / 15px) */}
+                        <div style={{ marginBottom: '2px' }}>
+                          <div style={{ fontSize: '20px', fontWeight: '800', color: '#0f172a', lineHeight: '1.2', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                             {name}
                           </div>
-                          <div style={{ fontSize: '10.5px', color: '#334155', fontWeight: '700', fontFamily: "'Inter', monospace", marginTop: '2px' }}>
+                          <div style={{ fontSize: '20px', color: '#334155', fontWeight: '700', fontFamily: "'Inter', monospace", marginTop: '2px' }}>
                             S/N: {formatSerial(serial)}
                           </div>
                         </div>
 
-                        {/* 2. 하단: 듀얼 QR (92px 듀얼: A4와 100% 동일 크기) */}
-                        <div style={{ display: 'flex', gap: '8px', alignItems: 'center', justifyContent: 'space-around', flex: 1, paddingBottom: '2mm' }}>
+                        {/* 2. 하단: 듀얼 QR (1.5배 확대: 135px 고해상도 듀얼) */}
+                        <div style={{ display: 'flex', gap: '6px', alignItems: 'center', justifyContent: 'space-between', flex: 1, paddingBottom: '1mm' }}>
                           {/* 대여 신청 QR */}
-                          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+                          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', flex: 1 }}>
                             <span style={{
-                              fontSize: '8px', fontWeight: '800', color: '#fff', background: '#2563eb',
-                              padding: '1.5px 6px', borderRadius: '3px', marginBottom: '3px', letterSpacing: '-0.3px'
+                              fontSize: '20px', fontWeight: '800', color: '#fff', background: '#2563eb',
+                              padding: '2px 8px', borderRadius: '4px', marginBottom: '2px', letterSpacing: '-0.3px'
                             }}>🔵 대여 신청</span>
-                            <img src={applyQr} alt="신청" style={{ width: '92px', height: '92px', border: '1px solid #94a3b8', borderRadius: '4px', background: '#fff' }} />
+                            <img src={applyQr} alt="신청" style={{ width: '120px', height: '120px', border: '1px solid #94a3b8', borderRadius: '5px', background: '#fff' }} />
                           </div>
 
                           {/* 반납 처리 QR */}
-                          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+                          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', flex: 1 }}>
                             <span style={{
-                              fontSize: '8px', fontWeight: '800', color: '#fff', background: '#dc2626',
-                              padding: '1.5px 6px', borderRadius: '3px', marginBottom: '3px', letterSpacing: '-0.3px'
+                              fontSize: '20px', fontWeight: '800', color: '#fff', background: '#dc2626',
+                              padding: '2px 8px', borderRadius: '4px', marginBottom: '2px', letterSpacing: '-0.3px'
                             }}>🔴 반납 처리</span>
-                            <img src={returnQr} alt="반납" style={{ width: '92px', height: '92px', border: '1px solid #94a3b8', borderRadius: '4px', background: '#fff' }} />
+                            <img src={returnQr} alt="반납" style={{ width: '120px', height: '120px', border: '1px solid #94a3b8', borderRadius: '5px', background: '#fff' }} />
                           </div>
                         </div>
                       </div>

@@ -320,10 +320,36 @@ export const returnEquipment = async (equipmentData) => {
 
     console.log('returnEquipment 호출:', dataWithTimestamp);
 
-    // 장비 데이터를 JSON 문자열로 변환
-    const equipmentDataJson = JSON.stringify(dataWithTimestamp);
+    // 사파리 URL 길이 제한 및 특수문자 방지를 위해 반납에 필요한 필수 필드만 정제
+    const cleanedPayload = {
+      serial: dataWithTimestamp.serial || dataWithTimestamp.serialNumber || '',
+      name: dataWithTimestamp.name || '',
+      tag: dataWithTimestamp.tag || '',
+      location: dataWithTimestamp.location || '본사',
+      assignee: dataWithTimestamp.assignee || '',
+      startDate: dataWithTimestamp.startDate || '',
+      returnDate: dataWithTimestamp.returnDate || timestampStr,
+      endDate: dataWithTimestamp.endDate || timestampStr,
+      partnerName: dataWithTimestamp.partnerName || '',
+      userName: dataWithTimestamp.userName || '',
+      memo: dataWithTimestamp.memo || '',
+      processedAt: dataWithTimestamp.processedAt || timestampStr,
+      timestamp: dataWithTimestamp.timestamp || timestampStr,
+      '처리시간스탬프': dataWithTimestamp['처리시간스탬프'] || timestampStr
+    };
 
-    const response = await fetch(`${GAS_URL}?action=returnEquipment&equipmentData=${encodeURIComponent(equipmentDataJson)}`);
+    const equipmentDataJson = JSON.stringify(cleanedPayload);
+
+    // 💡 사파리 bfcache 및 프록시 캐시 방지를 위한 no-store 헤더 및 타임스탬프 쿼리
+    const requestUrl = `${GAS_URL}?action=returnEquipment&equipmentData=${encodeURIComponent(equipmentDataJson)}&_t=${Date.now()}`;
+    const response = await fetch(requestUrl, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: {
+        'Pragma': 'no-cache',
+        'Cache-Control': 'no-cache'
+      }
+    });
     
     if (!response.ok) {
       throw new Error(`HTTP error! status: ${response.status}`);

@@ -23,7 +23,9 @@ const ProtectedRoute = ({ isAuthenticated, isInitializing, children }) => {
     const search = location.search || window.location.search;
     if (search && (search.includes('action=') || search.includes('serial='))) {
       console.log('📱 [ProtectedRoute] 미로그인 상태 QR 쿼리 보존:', search);
-      sessionStorage.setItem('pending_qr_params', search);
+      try { sessionStorage.setItem('pending_qr_params', search); } catch (e) {}
+      try { localStorage.setItem('pending_qr_params', search); } catch (e) {}
+      try { document.cookie = `pending_qr_params=${encodeURIComponent(search)}; path=/; max-age=600`; } catch (e) {}
     }
     return <Navigate to="/login" replace />;
   }
@@ -65,9 +67,23 @@ function App() {
             element={
               isAuthenticated ? (
                 (() => {
-                  const pending = sessionStorage.getItem('pending_qr_params');
+                  let pending = null;
+                  try { pending = sessionStorage.getItem('pending_qr_params'); } catch (e) {}
+                  if (!pending) {
+                    try { pending = localStorage.getItem('pending_qr_params'); } catch (e) {}
+                  }
+                  if (!pending) {
+                    try {
+                      const match = document.cookie.match(/(?:^|; )pending_qr_params=([^;]*)/);
+                      if (match && match[1]) pending = decodeURIComponent(match[1]);
+                    } catch (e) {}
+                  }
+
                   if (pending) {
-                    sessionStorage.removeItem('pending_qr_params');
+                    try { sessionStorage.removeItem('pending_qr_params'); } catch (e) {}
+                    try { localStorage.removeItem('pending_qr_params'); } catch (e) {}
+                    try { document.cookie = 'pending_qr_params=; path=/; max-age=0'; } catch (e) {}
+
                     const target = pending.startsWith('/') ? pending : `/${pending}`;
                     return <Navigate to={target} replace />;
                   }
