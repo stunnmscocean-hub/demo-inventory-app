@@ -999,21 +999,26 @@ const LabelPrintPage = () => {
                             {name}
                           </div>
 
-                          {/* 2. Serial Number (11pt, S/N: + alphabet highlighted) */}
+                          {/* 2. Serial Number (S/N: 11pt + 시리얼 25pt 확대, 바코드와 줄 여백 제거) */}
                           <div style={{
-                            fontSize: '11pt',
+                            fontSize: '25pt',
                             color: '#000000',
-                            fontWeight: '600',
-                            marginBottom: '2.5mm',
+                            fontWeight: '800',
+                            lineHeight: '1.05',
+                            letterSpacing: '-0.5px',
+                            marginBottom: '0',
                             display: 'flex',
-                            alignItems: 'center'
+                            alignItems: 'baseline',
+                            whiteSpace: 'nowrap',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis'
                           }}>
-                            <span>S/N:&nbsp;</span>
+                            <span style={{ fontSize: '11pt', fontWeight: '600', letterSpacing: '0' }}>S/N:&nbsp;</span>
                             {formatSerial(serial)}
                           </div>
 
-                          {/* 3. Barcode (Left-aligned, height 52px, barWidth 1.25) */}
-                          <div style={{ marginTop: 'auto', marginBottom: '1mm', display: 'flex', justifyContent: 'flex-start' }}>
+                          {/* 3. Barcode (Left-aligned, height 52px, barWidth 1.25, 여백 제거) */}
+                          <div style={{ marginTop: '0', marginBottom: '1mm', display: 'flex', justifyContent: 'flex-start' }}>
                             <BarcodeSvg
                               value={serial}
                               width={1.25}
@@ -1169,21 +1174,26 @@ const LabelPrintPage = () => {
                           {name}
                         </div>
 
-                        {/* 2. Serial Number (14.5pt, S/N: + alphabet highlighted: 1.5배 확대) */}
+                        {/* 2. Serial Number (S/N: 11pt + 시리얼 25pt 확대, 바코드와 줄 여백 제거) */}
                         <div style={{
-                          fontSize: '16pt',
+                          fontSize: '25pt',
                           color: '#000000',
-                          fontWeight: '600',
-                          marginBottom: '3mm',
+                          fontWeight: '800',
+                          lineHeight: '1.05',
+                          letterSpacing: '-0.5px',
+                          marginBottom: '0',
                           display: 'flex',
-                          alignItems: 'center'
+                          alignItems: 'baseline',
+                          whiteSpace: 'nowrap',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis'
                         }}>
-                          <span>S/N:&nbsp;</span>
+                          <span style={{ fontSize: '11pt', fontWeight: '600', letterSpacing: '0' }}>S/N:&nbsp;</span>
                           {formatSerial(serial)}
                         </div>
 
-                        {/* 3. Barcode (Left-aligned, height 66px, barWidth 1.65: 1.5배 확대) */}
-                        <div style={{ marginTop: 'auto', marginBottom: '1.5mm', display: 'flex', justifyContent: 'flex-start' }}>
+                        {/* 3. Barcode (Left-aligned, height 66px, barWidth 1.65, 여백 제거) */}
+                        <div style={{ marginTop: '0', marginBottom: '1.5mm', display: 'flex', justifyContent: 'flex-start' }}>
                           <BarcodeSvg
                             value={serial}
                             width={1.65}
