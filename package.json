@@ -12,6 +12,7 @@
     "@types/node": "^24.7.1",
     "@types/react": "^19.2.2",
     "@types/react-dom": "^19.2.1",
+    "@zxing/library": "^0.21.3",
     "axios": "^1.12.2",
     "cross-env": "^10.1.0",
     "exceljs": "^4.4.0",

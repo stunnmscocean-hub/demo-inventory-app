@@ -2698,7 +2698,7 @@ const MainPage = ({ user, onLogout }) => {
               ? `📷 이어서 반납 스캔 (${qrReturnList.length})`
               : lockedQrAction === 'apply'
                 ? `📷 이어서 대여 스캔 (${selectedEquipments.length})`
-                : '📷 QR 카메라 스캔'}
+                : '📷 QR/바코드 스캔'}
           </button>
           <button
             onClick={() => window.open('/label-print', '_blank')}
@@ -3294,7 +3294,7 @@ const MainPage = ({ user, onLogout }) => {
                 ? `📷 반납 스캔 (${qrReturnList.length})`
                 : lockedQrAction === 'apply'
                   ? `📷 대여 스캔 (${selectedEquipments.length})`
-                  : '📷 QR 스캔'}
+                  : '📷 QR/바코드'}
             </button>
             <button
               onClick={() => window.open('/label-print', '_blank')}

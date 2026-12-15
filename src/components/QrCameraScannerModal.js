@@ -1,5 +1,48 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import jsQR from 'jsqr';
+import {
+  MultiFormatReader,
+  DecodeHintType,
+  BarcodeFormat,
+  BinaryBitmap,
+  HybridBinarizer,
+  HTMLCanvasElementLuminanceSource
+} from '@zxing/library';
+
+const SUPPORTED_NATIVE_FORMATS = [
+  'qr_code',
+  'code_128',
+  'code_39',
+  'code_93',
+  'ean_13',
+  'ean_8',
+  'upc_a',
+  'upc_e',
+  'itf',
+  'codabar',
+  'data_matrix'
+];
+
+const createZxingReader = () => {
+  const hints = new Map();
+  hints.set(DecodeHintType.POSSIBLE_FORMATS, [
+    BarcodeFormat.CODE_128,
+    BarcodeFormat.CODE_39,
+    BarcodeFormat.CODE_93,
+    BarcodeFormat.EAN_13,
+    BarcodeFormat.EAN_8,
+    BarcodeFormat.UPC_A,
+    BarcodeFormat.UPC_E,
+    BarcodeFormat.ITF,
+    BarcodeFormat.CODABAR,
+    BarcodeFormat.DATA_MATRIX,
+    BarcodeFormat.QR_CODE
+  ]);
+  hints.set(DecodeHintType.TRY_HARDER, true);
+  const reader = new MultiFormatReader();
+  reader.setHints(hints);
+  return reader;
+};
 
 const playBeep = (isSuccess = true) => {
   try {
@@ -35,8 +78,12 @@ const QrCameraScannerModal = ({
 }) => {
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
+  const barcodeCanvasRef = useRef(null);
   const streamRef = useRef(null);
   const scanTimerRef = useRef(null);
+  const isDecodingRef = useRef(false);
+  const zxingReaderRef = useRef(null);
+  const nativeDetectorRef = useRef(null);
   const lastScanRef = useRef({ text: '', time: 0 });
   const onScanRawRef = useRef(onScanRaw);
 
@@ -109,11 +156,29 @@ const QrCameraScannerModal = ({
       }
 
       try {
+        // ZXing 리더 및 네이티브 BarcodeDetector(지원 브라우저) 준비
+        if (!zxingReaderRef.current) {
+          zxingReaderRef.current = createZxingReader();
+        }
+        if (!nativeDetectorRef.current && typeof window !== 'undefined' && 'BarcodeDetector' in window) {
+          try {
+            const supported = typeof window.BarcodeDetector.getSupportedFormats === 'function'
+              ? await window.BarcodeDetector.getSupportedFormats()
+              : SUPPORTED_NATIVE_FORMATS;
+            const formats = SUPPORTED_NATIVE_FORMATS.filter((f) => supported.includes(f));
+            if (formats.length > 0) {
+              nativeDetectorRef.current = new window.BarcodeDetector({ formats });
+            }
+          } catch (e) {
+            nativeDetectorRef.current = null;
+          }
+        }
+
         const stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: 'environment' },
-            width: { ideal: 1280 },
-            height: { ideal: 720 }
+            width: { ideal: 1920 },
+            height: { ideal: 1080 }
           },
           audio: false
         });
@@ -124,6 +189,15 @@ const QrCameraScannerModal = ({
         }
 
         streamRef.current = stream;
+
+        // 1D 바코드 선명도 확보를 위해 연속 자동초점 요청 (지원 기기 전용)
+        try {
+          const videoTrack = stream.getVideoTracks()[0];
+          if (videoTrack && typeof videoTrack.applyConstraints === 'function') {
+            videoTrack.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+          }
+        } catch (e) {}
+
         const video = videoRef.current;
         if (video) {
           video.srcObject = stream;
@@ -131,34 +205,85 @@ const QrCameraScannerModal = ({
           await video.play();
           setCameraReady(true);
 
-          scanTimerRef.current = setInterval(() => {
+          scanTimerRef.current = setInterval(async () => {
+            if (isDecodingRef.current) return;
             const v = videoRef.current;
             const c = canvasRef.current;
-            if (!v || !c || v.readyState < 2 || v.videoWidth === 0 || v.videoHeight === 0) return;
+            const bc = barcodeCanvasRef.current;
+            if (!v || !c || !bc || v.readyState < 2 || v.videoWidth === 0 || v.videoHeight === 0) return;
 
-            const targetWidth = Math.min(v.videoWidth, 640);
-            const scale = targetWidth / v.videoWidth;
-            const targetHeight = Math.round(v.videoHeight * scale);
-
-            if (c.width !== targetWidth || c.height !== targetHeight) {
-              c.width = targetWidth;
-              c.height = targetHeight;
-            }
-
-            const ctx = c.getContext('2d', { willReadFrequently: true });
-            if (!ctx) return;
-
-            ctx.drawImage(v, 0, 0, targetWidth, targetHeight);
+            isDecodingRef.current = true;
             try {
-              const imageData = ctx.getImageData(0, 0, targetWidth, targetHeight);
-              const code = jsQR(imageData.data, targetWidth, targetHeight, {
-                inversionAttempts: 'dontInvert'
-              });
-              if (code && code.data) {
-                handleDecoded(code.data);
+              // 1) 네이티브 BarcodeDetector (Chrome/Android 하드웨어 가속 QR + 1D 바코드)
+              if (nativeDetectorRef.current) {
+                try {
+                  const barcodes = await nativeDetectorRef.current.detect(v);
+                  if (barcodes && barcodes.length > 0 && barcodes[0].rawValue) {
+                    handleDecoded(barcodes[0].rawValue);
+                    return;
+                  }
+                } catch (e) {}
               }
-            } catch (e) {}
-          }, 180);
+
+              // 2) jsQR 전체 프레임 QR 디코딩 (iOS Safari 고속 QR 인식)
+              const qrWidth = Math.min(v.videoWidth, 640);
+              const qrScale = qrWidth / v.videoWidth;
+              const qrHeight = Math.round(v.videoHeight * qrScale);
+
+              if (c.width !== qrWidth || c.height !== qrHeight) {
+                c.width = qrWidth;
+                c.height = qrHeight;
+              }
+
+              const ctx = c.getContext('2d', { willReadFrequently: true });
+              if (ctx) {
+                ctx.drawImage(v, 0, 0, qrWidth, qrHeight);
+                try {
+                  const imageData = ctx.getImageData(0, 0, qrWidth, qrHeight);
+                  const code = jsQR(imageData.data, qrWidth, qrHeight, {
+                    inversionAttempts: 'dontInvert'
+                  });
+                  if (code && code.data) {
+                    handleDecoded(code.data);
+                    return;
+                  }
+                } catch (e) {}
+              }
+
+              // 3) ZXing 중앙 고해상도 영역 1D 바코드(CODE128/CODE39/EAN 등) + DataMatrix 디코딩 (iOS Safari 포함 전 브라우저 지원)
+              if (zxingReaderRef.current) {
+                const cropX = Math.round(v.videoWidth * 0.05);
+                const cropY = Math.round(v.videoHeight * 0.22);
+                const cropW = Math.round(v.videoWidth * 0.90);
+                const cropH = Math.round(v.videoHeight * 0.56);
+
+                const outW = Math.min(cropW, 960);
+                const outH = Math.round(cropH * (outW / cropW));
+
+                if (bc.width !== outW || bc.height !== outH) {
+                  bc.width = outW;
+                  bc.height = outH;
+                }
+
+                const bctx = bc.getContext('2d', { willReadFrequently: true });
+                if (bctx) {
+                  bctx.drawImage(v, cropX, cropY, cropW, cropH, 0, 0, outW, outH);
+                  try {
+                    const luminanceSource = new HTMLCanvasElementLuminanceSource(bc);
+                    const binaryBitmap = new BinaryBitmap(new HybridBinarizer(luminanceSource));
+                    const result = zxingReaderRef.current.decode(binaryBitmap);
+                    if (result && result.getText()) {
+                      handleDecoded(result.getText());
+                    }
+                  } catch (e) {
+                    // 프레임에 바코드가 없을 때 NotFoundException 발생 (정상)
+                  }
+                }
+              }
+            } finally {
+              isDecodingRef.current = false;
+            }
+          }, 160);
         }
       } catch (err) {
         if (!cancelled) {
@@ -240,14 +365,14 @@ const QrCameraScannerModal = ({
         }}>
           <div>
             <div style={{ fontSize: '16px', fontWeight: '800' }}>
-              📷 QR 연속 스캔 {lockedAction ? (isReturn ? '(반납 고정)' : '(대여 추가 고정)') : ''}
+              📷 QR · 바코드 연속 스캔 {lockedAction ? (isReturn ? '(반납 고정)' : '(대여 추가 고정)') : ''}
             </div>
             <div style={{ fontSize: '11px', opacity: 0.9, marginTop: '2px' }}>
               {lockedAction === 'apply'
-                ? '대여 신청 모드로 고정됨 · 동일 액션만 연속 추가 가능'
+                ? '대여 추가 모드로 고정됨 · QR/바코드 연속 스캔 가능'
                 : lockedAction === 'return'
-                  ? '반납 모드로 고정됨 · 반납 장비만 연속 추가 가능'
-                  : '첫 스캔한 QR(대여/반납) 액션으로 자동 고정됩니다'}
+                  ? '반납 모드로 고정됨 · QR/바코드 연속 스캔 가능'
+                  : 'QR은 자동 인식 · 바코드는 아래에서 [대여 추가/반납] 선택 후 스캔'}
             </div>
           </div>
           <button
@@ -383,18 +508,30 @@ const QrCameraScannerModal = ({
             }}
           />
           <canvas ref={canvasRef} style={{ display: 'none' }} />
+          <canvas ref={barcodeCanvasRef} style={{ display: 'none' }} />
 
-          {/* 스캔 가이드 프레임 */}
+          {/* 스캔 가이드 프레임 (QR + 1D 바코드 겸용 와이드 프레임) */}
           {cameraReady && !cameraError && (
             <div style={{
               position: 'absolute',
-              width: '175px',
-              height: '175px',
+              width: '82%',
+              maxWidth: '290px',
+              height: '155px',
               border: `3px solid ${isReturn ? '#f87171' : (isApply ? '#60a5fa' : '#34d399')}`,
               borderRadius: '14px',
               boxShadow: '0 0 0 9999px rgba(15, 23, 42, 0.35)',
-              pointerEvents: 'none'
-            }} />
+              pointerEvents: 'none',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center'
+            }}>
+              <div style={{
+                width: '88%',
+                height: '2px',
+                background: isReturn ? 'rgba(248, 113, 113, 0.85)' : (isApply ? 'rgba(96, 165, 250, 0.85)' : 'rgba(52, 211, 153, 0.85)'),
+                boxShadow: '0 0 6px rgba(255,255,255,0.6)'
+              }} />
+            </div>
           )}
 
           {!cameraReady && !cameraError && (
