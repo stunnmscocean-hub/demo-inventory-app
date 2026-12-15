@@ -178,7 +178,10 @@ export const getUserInfo = async (code, redirectUri) => {
 // ===== 장비 데이터 조회 =====
 export const getEquipmentData = async () => {
   try {
-    const response = await fetch(`${GAS_URL}?action=getEquipmentData`);
+    const response = await fetch(`${GAS_URL}?action=getEquipmentData&_t=${Date.now()}`, {
+      method: 'GET',
+      cache: 'no-store'
+    });
     
     if (!response.ok) {
       throw new Error(`HTTP error! status: ${response.status}`);
@@ -322,17 +325,17 @@ export const returnEquipment = async (equipmentData) => {
 
     // 사파리 URL 길이 제한 및 특수문자 방지를 위해 반납에 필요한 필수 필드만 정제
     const cleanedPayload = {
-      serial: dataWithTimestamp.serial || dataWithTimestamp.serialNumber || '',
-      name: dataWithTimestamp.name || '',
-      tag: dataWithTimestamp.tag || '',
-      location: dataWithTimestamp.location || '본사',
-      assignee: dataWithTimestamp.assignee || '',
-      startDate: dataWithTimestamp.startDate || '',
+      serial: dataWithTimestamp.serial || dataWithTimestamp.serialNumber || dataWithTimestamp['시리얼넘버'] || '',
+      name: dataWithTimestamp.name || dataWithTimestamp['제품명'] || '',
+      tag: dataWithTimestamp.tag || dataWithTimestamp['Tag'] || '',
+      location: dataWithTimestamp.location || dataWithTimestamp['보관위치'] || '본사',
+      assignee: dataWithTimestamp.assignee || dataWithTimestamp['대여담당자'] || '',
+      startDate: dataWithTimestamp.startDate || dataWithTimestamp['시작일'] || '',
       returnDate: dataWithTimestamp.returnDate || timestampStr,
-      endDate: dataWithTimestamp.endDate || timestampStr,
-      partnerName: dataWithTimestamp.partnerName || '',
-      userName: dataWithTimestamp.userName || '',
-      memo: dataWithTimestamp.memo || '',
+      endDate: dataWithTimestamp.endDate || dataWithTimestamp['종료일'] || timestampStr,
+      partnerName: dataWithTimestamp.partnerName || dataWithTimestamp['파트너명'] || '',
+      userName: dataWithTimestamp.userName || dataWithTimestamp['사용자명'] || '',
+      memo: dataWithTimestamp.memo || dataWithTimestamp['비고'] || '',
       processedAt: dataWithTimestamp.processedAt || timestampStr,
       timestamp: dataWithTimestamp.timestamp || timestampStr,
       '처리시간스탬프': dataWithTimestamp['처리시간스탬프'] || timestampStr
@@ -340,15 +343,11 @@ export const returnEquipment = async (equipmentData) => {
 
     const equipmentDataJson = JSON.stringify(cleanedPayload);
 
-    // 💡 사파리 bfcache 및 프록시 캐시 방지를 위한 no-store 헤더 및 타임스탬프 쿼리
+    // 💡 GAS는 OPTIONS CORS 프리플라이트를 지원하지 않으므로 커스텀 headers 없이 쿼리 타임스탬프와 cache 옵션만 사용
     const requestUrl = `${GAS_URL}?action=returnEquipment&equipmentData=${encodeURIComponent(equipmentDataJson)}&_t=${Date.now()}`;
     const response = await fetch(requestUrl, {
       method: 'GET',
-      cache: 'no-store',
-      headers: {
-        'Pragma': 'no-cache',
-        'Cache-Control': 'no-cache'
-      }
+      cache: 'no-store'
     });
     
     if (!response.ok) {

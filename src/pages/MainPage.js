@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { initGoogleApis } from '../utils/googleSheetPdfExporter';
 import { parseEquipmentCsv, parseUsageCsv, parsePartnerCsv } from '../utils/csvParser';
 import { getEquipmentData, getPartnerData, returnEquipment, uploadFile, updateFormSubmission, logSearchHistory } from '../services/api';
-import { setCacheData, getForceCacheData, findDataChanges, CACHE_KEYS } from '../utils/dataCache';
+import { setCacheData, getForceCacheData, findDataChanges, clearCache, CACHE_KEYS } from '../utils/dataCache';
 import JpgViewer from '../components/JpgViewer';
 import MultiEquipmentApplicationForm from '../components/MultiEquipmentApplicationForm';
 import styles from './MainPage.module.css';
@@ -1010,6 +1010,8 @@ const MainPage = ({ user, onLogout }) => {
   // 섹션별 로딩 상태
   const [loadingMyDemos, setLoadingMyDemos] = useState(true);
   const [loadingEquipments, setLoadingEquipments] = useState(true);
+  const [serverEquipmentsLoaded, setServerEquipmentsLoaded] = useState(false); // 최신 서버 데이터 수신 완료 여부
+  const [qrCheckingStatus, setQrCheckingStatus] = useState(false); // QR 반납 시 최신 상태 조회 중 표시
   const [, setLoadingPartners] = useState(true); // loadingPartners는 사용하지 않지만 setLoadingPartners는 사용
 
   // 📱 QR 연속 스캔 시 장바구니 유지를 위해 sessionStorage에서 복원
@@ -1171,6 +1173,12 @@ const MainPage = ({ user, onLogout }) => {
       return;
     }
 
+    // 💡 QR 반납은 로컬 캐시 오판('이미 반납완료' 오탐 및 구 대여정보 사용) 방지를 위해 최신 서버 데이터가 도착할 때까지 대기
+    if (action === 'return' && !serverEquipmentsLoaded) {
+      setQrCheckingStatus(true);
+      return;
+    }
+
     // 장비 목록에서 대상 장비 검색
     const targetEq = (allEquipments || []).find(item => {
       const s = (item.serial || item.serialNumber || item['시리얼넘버'] || '').toString();
@@ -1178,8 +1186,9 @@ const MainPage = ({ user, onLogout }) => {
       return cleanItemSerial === cleanScanned;
     });
 
-    // 🎯 CASE 1: 장비를 찾은 경우 (캐시 또는 최신 서버 데이터에 존재)
+    // 🎯 CASE 1: 장비를 찾은 경우 (반납은 최신 서버 데이터, 대여신청은 캐시 또는 최신 서버 데이터)
     if (targetEq) {
+      setQrCheckingStatus(false);
       hasLoggedQrScanRef.current = cleanScanned; // 처리 완료 플래그 설정
 
       // 📊 정상 장비명으로 1회만 로깅
@@ -1214,9 +1223,13 @@ const MainPage = ({ user, onLogout }) => {
         window.history.replaceState(null, '', window.location.pathname);
       } else if (action === 'return') {
         const isCurrentlyInUse = ['대여중', '대여신청', '사용중', '대여중/신청', '대여중(신청됨)'].includes(cleanStatus);
+        const isUnavailable = ['사용불가', '대여불가', '고장', '폐기', '분실'].some(k => cleanStatus.includes(k));
         if (isCurrentlyInUse) {
           // 💡 사파리 confirm 차단 방지: React 인앱 모달을 띄워 사용자 명시 터치로 안전하게 반납 처리
           setQrReturnTarget(targetEq);
+        } else if (isUnavailable) {
+          alert(`⚠️ 현재 '사용불가' 상태의 장비입니다.`);
+          window.history.replaceState(null, '', window.location.pathname);
         } else {
           alert(`ℹ️ 이미 반납 완료되어 보관 중인 장비입니다.`);
           window.history.replaceState(null, '', window.location.pathname);
@@ -1226,12 +1239,13 @@ const MainPage = ({ user, onLogout }) => {
       // 🎯 CASE 2: 장비를 아직 못 찾은 경우
       // 만약 아직 백그라운드 서버 데이터 로딩 중이라면,
       // ❌ 절대 "미등록장비"로 미리 로그를 남기지 않고, 최신 데이터가 도착할 때까지 대기!
-      if (loadingEquipments) {
+      if (!serverEquipmentsLoaded || loadingEquipments) {
         console.log(`⏳ [QR 스캔 대기] 장비(${scannedSerial})를 캐시에서 찾지 못해 최신 서버 장비 데이터를 기다리는 중입니다...`);
         return;
       }
 
-      // 서버 최신 데이터 로딩이 완전히 끝났는데도(loadingEquipments === false) 없는 경우에만 최종 미등록 처리
+      setQrCheckingStatus(false);
+      // 서버 최신 데이터 로딩이 완전히 끝났는데도(serverEquipmentsLoaded === true) 없는 경우에만 최종 미등록 처리
       hasLoggedQrScanRef.current = cleanScanned;
       logSearchHistory({
         email: user?.email || '미인증/확인중',
@@ -1244,7 +1258,7 @@ const MainPage = ({ user, onLogout }) => {
       alert(`⚠️ 등록되지 않은 시리얼 번호입니다: ${scannedSerial}`);
       window.history.replaceState(null, '', window.location.pathname);
     }
-  }, [allEquipments, loadingEquipments, user?.email, user?.name]);
+  }, [allEquipments, loadingEquipments, serverEquipmentsLoaded, user?.email, user?.name]);
 
   useEffect(() => {
     const fetchAllCsvData = async () => {
@@ -1585,7 +1599,7 @@ const MainPage = ({ user, onLogout }) => {
         // 🔄 변경사항 확인 및 업데이트
         if (cachedEquipment && cachedEquipment.length > 0) {
           const changes = findDataChanges(cachedEquipment, allEquipmentFromSheet, 'serial');
-          if (changes.hasChanges) {
+          if (changes.hasChanges || cachedEquipment.length !== allEquipmentFromSheet.length) {
             // console.log('🆕 장비 데이터 변경사항 발견 - UI 업데이트');
             processEquipmentData(allEquipmentFromSheet, userName);
           } else {
@@ -1597,6 +1611,7 @@ const MainPage = ({ user, onLogout }) => {
         }
 
         setLoadingEquipments(false); // 장비 목록 로딩 완료
+        setServerEquipmentsLoaded(true); // 최신 서버 데이터 수신 완료
         console.log('✅ 장비 데이터 처리 완료:', allEquipmentFromSheet.length, 'items');
 
         // Fetch partner data from Google Sheet instead of CSV
@@ -1680,6 +1695,8 @@ const MainPage = ({ user, onLogout }) => {
 
       } catch (error) {
         console.error("Error fetching or parsing CSV:", error);
+        setLoadingEquipments(false);
+        setServerEquipmentsLoaded(true);
       }
     };
 
@@ -1867,8 +1884,9 @@ const MainPage = ({ user, onLogout }) => {
     setIsReturning(false);
 
     if (successCount > 0) {
-      // 성공한 경우 선택 초기화 및 페이지 새로고침
+      // 성공한 경우 선택 초기화, 장비 캐시 무효화 및 페이지 새로고침
       setSelectedDemos([]);
+      clearCache(CACHE_KEYS.EQUIPMENT);
 
       setTimeout(() => {
         alert(`✅ ${successCount}개 장비 반납이 완료되었습니다!${failCount > 0 ? `\n(실패: ${failCount}개)` : ''}\n페이지를 새로고침합니다.`);
@@ -1982,8 +2000,9 @@ const MainPage = ({ user, onLogout }) => {
           addLog(`✅ ${returnedDemo.name} 반납 완료!`, 'success');
 
           // 클라이언트 상태 업데이트
-          // 1. 내 데모 목록에서 제거
+          // 1. 내 데모 목록에서 제거 및 장비 캐시 무효화
           setMyDemos(prev => prev.filter(demo => demo.id !== demoId));
+          clearCache(CACHE_KEYS.EQUIPMENT);
 
           // 2. 전체 장비 데이터 새로고침 (다음 로딩 시 반영)
           // 실시간 반영을 위해 상태만 업데이트 (서버 데이터는 다음 새로고침 시 반영)
@@ -3148,6 +3167,39 @@ const MainPage = ({ user, onLogout }) => {
               </div>
             )}
 
+            {/* 📱 QR 반납 시 최신 서버 대여 상태 확인 대기 안내 */}
+            {qrCheckingStatus && !qrReturnTarget && (
+              <div style={{
+                position: 'fixed',
+                top: 0,
+                left: 0,
+                right: 0,
+                bottom: 0,
+                backgroundColor: 'rgba(15, 23, 42, 0.45)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                zIndex: 9998,
+                padding: '16px',
+                backdropFilter: 'blur(2px)'
+              }}>
+                <div style={{
+                  background: '#ffffff',
+                  borderRadius: '14px',
+                  padding: '20px 24px',
+                  maxWidth: '320px',
+                  width: '100%',
+                  boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.15)',
+                  textAlign: 'center',
+                  fontSize: '14px',
+                  fontWeight: '700',
+                  color: '#1e293b'
+                }}>
+                  🔄 최신 장비 대여 상태 확인 중...
+                </div>
+              </div>
+            )}
+
             {/* 📱 사파리/모바일 호환 QR 반납 확인 전용 인앱 모달 */}
             {qrReturnTarget && (
               <div style={{
@@ -3194,6 +3246,7 @@ const MainPage = ({ user, onLogout }) => {
                       disabled={qrReturnLoading}
                       onClick={() => {
                         setQrReturnTarget(null);
+                        hasLoggedQrScanRef.current = false;
                         window.history.replaceState(null, '', window.location.pathname);
                       }}
                       style={{
@@ -3216,7 +3269,10 @@ const MainPage = ({ user, onLogout }) => {
                         setQrReturnLoading(true);
                         try {
                           await returnEquipment(qrReturnTarget);
-                          alert(`✅ ${qrReturnTarget.name} (${qrReturnTarget.serial}) 반납 처리가 완료되었습니다.`);
+                          clearCache(CACHE_KEYS.EQUIPMENT);
+                          const displaySerial = qrReturnTarget.serial || qrReturnTarget.serialNumber || qrReturnTarget['시리얼넘버'] || '';
+                          window.history.replaceState(null, '', window.location.pathname);
+                          alert(`✅ ${qrReturnTarget.name} (${displaySerial}) 반납 처리가 완료되었습니다.`);
                           window.location.href = window.location.pathname;
                         } catch (err) {
                           alert(`반납 실패: ${err.message}`);

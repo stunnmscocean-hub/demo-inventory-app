@@ -8,6 +8,7 @@ import QrPrintPage from './pages/QrPrintPage';
 import LabelPrintPage from './pages/LabelPrintPage';
 import InventoryAuditPage from './pages/InventoryAuditPage';
 import OAuthCallback from './components/OAuthCallback';
+import { readPendingQrParams, clearPendingQrParams } from './utils/dataCache';
 import './App.css';
 
 // 🔒 QR 쿼리 파라미터 동기적 보존 및 로그인 전용 라우터
@@ -33,8 +34,27 @@ const ProtectedRoute = ({ isAuthenticated, isInitializing, children }) => {
   return children;
 };
 
+// 로그인 직후 QR 파라미터 유실 없이 안전하게 리다이렉트
+const PostLoginRedirect = () => {
+  const [target] = useState(() => {
+    const pending = readPendingQrParams();
+    if (!pending) return '/';
+    return pending.startsWith('/') ? pending : `/${pending}`;
+  });
+
+  useEffect(() => {
+    clearPendingQrParams();
+  }, []);
+
+  return <Navigate to={target} replace />;
+};
+
 function App() {
-  const { isAuthenticated, user, logout, checkTokenExpiry, initializeFromStorage } = useAuthStore();
+  const isAuthenticated = useAuthStore((state) => state.isAuthenticated);
+  const user = useAuthStore((state) => state.user);
+  const logout = useAuthStore((state) => state.logout);
+  const checkTokenExpiry = useAuthStore((state) => state.checkTokenExpiry);
+  const initializeFromStorage = useAuthStore((state) => state.initializeFromStorage);
   const [isInitializing, setIsInitializing] = useState(true);
 
   // 앱 초기화 시 인증 상태 확인
@@ -66,29 +86,7 @@ function App() {
             path="/login" 
             element={
               isAuthenticated ? (
-                (() => {
-                  let pending = null;
-                  try { pending = sessionStorage.getItem('pending_qr_params'); } catch (e) {}
-                  if (!pending) {
-                    try { pending = localStorage.getItem('pending_qr_params'); } catch (e) {}
-                  }
-                  if (!pending) {
-                    try {
-                      const match = document.cookie.match(/(?:^|; )pending_qr_params=([^;]*)/);
-                      if (match && match[1]) pending = decodeURIComponent(match[1]);
-                    } catch (e) {}
-                  }
-
-                  if (pending) {
-                    try { sessionStorage.removeItem('pending_qr_params'); } catch (e) {}
-                    try { localStorage.removeItem('pending_qr_params'); } catch (e) {}
-                    try { document.cookie = 'pending_qr_params=; path=/; max-age=0'; } catch (e) {}
-
-                    const target = pending.startsWith('/') ? pending : `/${pending}`;
-                    return <Navigate to={target} replace />;
-                  }
-                  return <Navigate to="/" replace />;
-                })()
+                <PostLoginRedirect />
               ) : (
                 <LoginPage />
               )

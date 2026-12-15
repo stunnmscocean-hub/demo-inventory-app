@@ -172,5 +172,29 @@ export const applyDataChanges = (currentData, changes, idField = 'id') => {
   return updatedData;
 };
 
+/**
+ * 미로그인 상태 QR 리다이렉트 파라미터 읽기 / 삭제 (Safari 인앱 브라우저 호환 3중 저장소)
+ */
+export const readPendingQrParams = () => {
+  let pending = null;
+  try { pending = sessionStorage.getItem('pending_qr_params'); } catch (e) {}
+  if (!pending) {
+    try { pending = localStorage.getItem('pending_qr_params'); } catch (e) {}
+  }
+  if (!pending) {
+    try {
+      const match = document.cookie.match(/(?:^|; )pending_qr_params=([^;]*)/);
+      if (match && match[1]) pending = decodeURIComponent(match[1]);
+    } catch (e) {}
+  }
+  return pending;
+};
+
+export const clearPendingQrParams = () => {
+  try { sessionStorage.removeItem('pending_qr_params'); } catch (e) {}
+  try { localStorage.removeItem('pending_qr_params'); } catch (e) {}
+  try { document.cookie = 'pending_qr_params=; path=/; max-age=0'; } catch (e) {}
+};
+
 export { CACHE_KEYS };
 

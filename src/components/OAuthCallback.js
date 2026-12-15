@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import useAuthStore from '../stores/authStore';
 import { getUserInfo } from '../services/api';
+import { readPendingQrParams, clearPendingQrParams } from '../utils/dataCache';
 
 const OAuthCallback = () => {
   const [isProcessing, setIsProcessing] = useState(true);
@@ -39,7 +40,15 @@ const OAuthCallback = () => {
           login(userInfo);
           // URL에서 인증 코드 제거
           window.history.replaceState({}, document.title, window.location.pathname);
-          navigate('/');
+
+          const pending = readPendingQrParams();
+          if (pending) {
+            clearPendingQrParams();
+            const target = pending.startsWith('/') ? pending : `/${pending}`;
+            navigate(target, { replace: true });
+          } else {
+            navigate('/');
+          }
         } else {
           setError('Failed to get user information');
         }
