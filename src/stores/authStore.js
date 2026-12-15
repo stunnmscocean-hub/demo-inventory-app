@@ -30,7 +30,9 @@ const useAuthStore = create(
         // ⚡ 로그인 시 장바구니 및 임시 파라미터만 초기화하고, 장비/파트너 캐시는 보존하여 초고속 즉시 표시(0.01초) 지원
         try {
           localStorage.removeItem('qr_cart_serials');
+          localStorage.removeItem('qr_return_serials');
           document.cookie = 'qr_cart_serials=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax';
+          document.cookie = 'qr_return_serials=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax';
         } catch (e) {
           console.warn('임시 장바구니 초기화 중 오류:', e);
         }
@@ -50,8 +52,10 @@ const useAuthStore = create(
           localStorage.removeItem('demo_partner_cache');
           localStorage.removeItem('demo_my_demos_cache');
           localStorage.removeItem('qr_cart_serials');
+          localStorage.removeItem('qr_return_serials');
           sessionStorage.removeItem('pending_qr_params');
           document.cookie = 'qr_cart_serials=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax';
+          document.cookie = 'qr_return_serials=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax';
         } catch (e) {}
 
         set({ 

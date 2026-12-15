@@ -5,7 +5,69 @@ import { getEquipmentData, getPartnerData, returnEquipment, uploadFile, updateFo
 import { setCacheData, getForceCacheData, findDataChanges, clearCache, CACHE_KEYS } from '../utils/dataCache';
 import JpgViewer from '../components/JpgViewer';
 import MultiEquipmentApplicationForm from '../components/MultiEquipmentApplicationForm';
+import QrCameraScannerModal from '../components/QrCameraScannerModal';
 import styles from './MainPage.module.css';
+
+// 📱 QR 장바구니 / 반납 목록 공통 저장소 헬퍼 (localStorage + Cookie)
+const getStoredSerialList = (key) => {
+  try {
+    const fromLocal = localStorage.getItem(key);
+    if (fromLocal) {
+      const parsed = JSON.parse(fromLocal);
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
+  } catch (e) {}
+
+  try {
+    const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const match = document.cookie.match(new RegExp(`(?:^|; )${escaped}=([^;]*)`));
+    if (match && match[1]) {
+      const parsed = JSON.parse(decodeURIComponent(match[1]));
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
+  } catch (e) {}
+
+  return [];
+};
+
+const setStoredSerialList = (key, serials) => {
+  if (!serials || serials.length === 0) {
+    try { localStorage.removeItem(key); } catch (e) {}
+    try { document.cookie = `${key}=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax`; } catch (e) {}
+    return;
+  }
+  try { localStorage.setItem(key, JSON.stringify(serials)); } catch (e) {}
+  try {
+    document.cookie = `${key}=${encodeURIComponent(JSON.stringify(serials))}; path=/; max-age=86400; SameSite=Lax`;
+  } catch (e) {}
+};
+
+const parseQrPayload = (rawText) => {
+  const trimmed = (rawText || '').toString().trim();
+  if (!trimmed) return { action: null, serial: '' };
+  try {
+    if (/^https?:\/\//i.test(trimmed) || trimmed.includes('?') || trimmed.includes('action=') || trimmed.includes('serial=')) {
+      const url = /^https?:\/\//i.test(trimmed)
+        ? new URL(trimmed)
+        : new URL(trimmed.startsWith('/') ? `https://demodevice.kr${trimmed}` : `https://demodevice.kr/?${trimmed.replace(/^\?/, '')}`);
+      const rawAction = (url.searchParams.get('action') || url.searchParams.get('scan_action') || '').toLowerCase();
+      const serial = (url.searchParams.get('serial') || url.searchParams.get('scan') || url.searchParams.get('sn') || '').trim();
+      const action = rawAction === 'return' ? 'return' : (rawAction === 'apply' ? 'apply' : null);
+      if (serial) return { action, serial };
+    }
+  } catch (e) {}
+  return { action: null, serial: trimmed };
+};
+
+const isEquipmentCurrentlyInUse = (status) => {
+  const cleanStatus = (status || '').toString().trim().replace(/\s+/g, '');
+  return ['대여중', '대여신청', '사용중', '대여중/신청', '대여중(신청됨)'].includes(cleanStatus);
+};
+
+const isEquipmentUnavailable = (status) => {
+  const cleanStatus = (status || '').toString().trim().replace(/\s+/g, '');
+  return ['사용불가', '대여불가', '고장', '폐기', '분실'].some((k) => cleanStatus.includes(k));
+};
 
 // 날짜 문자열 파싱 헬퍼 함수 (YYYY-MM-DD, YYYY/MM/DD, YYYY.MM.DD, 한국어 및 YYYYMMDD 호환)
 const parseDateString = (dateString) => {
@@ -1019,9 +1081,14 @@ const MainPage = ({ user, onLogout }) => {
   const [selectedEquipments, setSelectedEquipments] = useState([]); // State for selected equipments
   const [selectedDemos, setSelectedDemos] = useState([]); // State for selected demos to return
   const [isReturning, setIsReturning] = useState(false); // 반납 진행 중 상태
-  const [qrReturnTarget, setQrReturnTarget] = useState(null); // 💡 사파리 네이티브 confirm 차단 방지용 모달 상태
+  const [qrReturnList, setQrReturnList] = useState([]); // 📱 QR 연속 반납 대기 목록
+  const [showQrReturnModal, setShowQrReturnModal] = useState(false); // QR 반납 대기 목록 모달 표시 여부
   const [qrReturnLoading, setQrReturnLoading] = useState(false);
+  const [qrReturnProgress, setQrReturnProgress] = useState(''); // 일괄 반납 진행 상태 텍스트
+  const [showQrScannerModal, setShowQrScannerModal] = useState(false); // 📷 인앱 카메라 QR 스캐너 모달
   const [returnLogs, setReturnLogs] = useState([]); // 반납 진행 로그
+  // 🔒 처음 실행한 액션으로 고정 ('apply' | 'return' | null) - 대여 추가와 반납 동시 실행 차단
+  const lockedQrAction = selectedEquipments.length > 0 ? 'apply' : (qrReturnList.length > 0 ? 'return' : null);
   // const [excelImage, setExcelImage] = useState(null); // State for Excel image preview (no longer needed for direct PDF export)
   const [showApplicationForm, setShowApplicationForm] = useState(false); // State for showing application form
   const [googleApiLoaded, setGoogleApiLoaded] = useState(false); // State to track Google API readiness
@@ -1088,177 +1155,284 @@ const MainPage = ({ user, onLogout }) => {
     setFilteredEquipments(initialFiltered);
   }, [showInUseEquipment]);
 
-  // 📱 듀얼 QR 스캔 URL 파라미터 감지 (action=apply / action=return)
-  // localStorage + Cookie 듀얼 저장으로 iOS 사파리 다중 탭 개설 시 장바구니 실시간 동기화
-  useEffect(() => {
-    // 1️⃣ 장바구니 복원 헬퍼
-    const getStoredCartSerials = () => {
-      try {
-        const fromLocal = localStorage.getItem('qr_cart_serials');
-        if (fromLocal) {
-          const parsed = JSON.parse(fromLocal);
-          if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-        }
-      } catch (e) {}
-
-      try {
-        const match = document.cookie.match(/(?:^|; )qr_cart_serials=([^;]*)/);
-        if (match && match[1]) {
-          const parsed = JSON.parse(decodeURIComponent(match[1]));
-          if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-        }
-      } catch (e) {}
-
-      return [];
-    };
-
-    const setStoredCartSerials = (serials) => {
-      try {
-        localStorage.setItem('qr_cart_serials', JSON.stringify(serials));
-      } catch (e) {}
-
-      try {
-        document.cookie = `qr_cart_serials=${encodeURIComponent(JSON.stringify(serials))}; path=/; max-age=86400; SameSite=Lax`;
-      } catch (e) {}
-    };
-
-    // 장비 데이터가 로드되었을 때 기존 장바구니 복원 (1회 실행)
-    if (allEquipments && allEquipments.length > 0) {
-      try {
-        const savedSerials = getStoredCartSerials();
-        if (savedSerials.length > 0) {
-          const restoredItems = savedSerials
-            .map(serial => {
-              const cleanSaved = (serial || '').toString().replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
-              return allEquipments.find(item => {
-                const s = (item.serial || item.serialNumber || item['시리얼넘버'] || '').toString();
-                const cleanItemSerial = s.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
-                return cleanItemSerial === cleanSaved;
-              });
-            })
-            .filter(Boolean);
-
-          if (restoredItems.length > 0) {
-            setSelectedEquipments(prev => {
-              const merged = [...prev];
-              restoredItems.forEach(item => {
-                const itemCleanSerial = (item.serial || item.serialNumber || '').toString().replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
-                const exists = merged.some(eq => {
-                  const eqCleanSerial = (eq.serial || eq.serialNumber || '').toString().replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
-                  return (eqCleanSerial && itemCleanSerial) ? eqCleanSerial === itemCleanSerial : eq.id === item.id;
-                });
-                if (!exists) merged.push(item);
-              });
-
-              const mergedSerials = merged.map(eq => (eq.serial || eq.serialNumber || '').toString().trim()).filter(Boolean);
-              setStoredCartSerials(mergedSerials);
-              return merged;
-            });
-          }
-        }
-      } catch (e) { console.warn('장바구니 복원 실패:', e); }
+  // 📱 통합 QR 액션 처리기 (URL 스캔 & 인앱 카메라 스캔 공용)
+  // 처음 실행한 액션('apply' 또는 'return')만 연속 추가 허용, 동시 혼합 차단
+  const processQrAction = useCallback(({ action, serial, source = 'camera' }) => {
+    const rawSerial = (serial || '').toString().trim();
+    if (!rawSerial) {
+      return { ok: false, tone: 'error', message: '유효한 시리얼 번호를 읽지 못했습니다.' };
     }
 
-    // 2️⃣ 현재 URL의 QR 파라미터 처리
-    const params = new URLSearchParams(window.location.search);
-    const action = params.get('action') || params.get('scan_action') || 'apply';
-    const scannedSerial = params.get('serial') || params.get('scan') || params.get('sn');
-
-    if (!scannedSerial) return;
-
-    const cleanScanned = scannedSerial.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
-
-    // 이미 처리 완료된 시리얼이면 중복 처리 방지
-    if (hasLoggedQrScanRef.current === cleanScanned) {
-      return;
+    const effectiveAction = action || lockedQrAction;
+    if (!effectiveAction) {
+      return {
+        ok: false,
+        tone: 'warning',
+        message: '대여/반납 액션 정보가 없는 코드입니다. 상단에서 [대여 추가] 또는 [반납]을 먼저 선택해주세요.'
+      };
     }
 
-    // 💡 QR 반납은 로컬 캐시 오판('이미 반납완료' 오탐 및 구 대여정보 사용) 방지를 위해 최신 서버 데이터가 도착할 때까지 대기
-    if (action === 'return' && !serverEquipmentsLoaded) {
-      setQrCheckingStatus(true);
-      return;
+    // 🔒 동시 액션 충돌 차단 (대여 추가 중 반납 불가 / 반납 중 대여 추가 불가)
+    if (lockedQrAction && lockedQrAction !== effectiveAction) {
+      const msg = lockedQrAction === 'apply'
+        ? '⚠️ 현재 [대여 추가] 연속 스캔 중입니다. 반납을 진행하려면 먼저 대여 신청을 완료하거나 목록을 비워주세요.'
+        : '⚠️ 현재 [반납] 연속 스캔 중입니다. 대여 신청을 진행하려면 먼저 반납을 완료하거나 반납 목록을 비워주세요.';
+      return { ok: false, tone: 'warning', message: msg };
     }
 
-    // 장비 목록에서 대상 장비 검색
-    const targetEq = (allEquipments || []).find(item => {
+    const cleanScanned = rawSerial.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+    const targetEq = (allEquipments || []).find((item) => {
       const s = (item.serial || item.serialNumber || item['시리얼넘버'] || '').toString();
       const cleanItemSerial = s.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
       return cleanItemSerial === cleanScanned;
     });
 
-    // 🎯 CASE 1: 장비를 찾은 경우 (반납은 최신 서버 데이터, 대여신청은 캐시 또는 최신 서버 데이터)
-    if (targetEq) {
-      setQrCheckingStatus(false);
-      hasLoggedQrScanRef.current = cleanScanned; // 처리 완료 플래그 설정
-
-      // 📊 정상 장비명으로 1회만 로깅
+    if (!targetEq) {
       logSearchHistory({
         email: user?.email || '미인증/확인중',
         userName: user?.name || '사용자',
-        accessType: action === 'apply' ? 'QR_대여신청' : (action === 'return' ? 'QR_반납' : 'QR_스캔'),
-        query: scannedSerial,
-        equipmentName: targetEq.name,
+        accessType: effectiveAction === 'apply' ? 'QR_대여신청' : 'QR_반납',
+        query: rawSerial,
+        equipmentName: `미등록장비(S/N: ${rawSerial})`,
         applied: false
       });
+      return { ok: false, tone: 'error', message: `⚠️ 등록되지 않은 시리얼 번호입니다: ${rawSerial}` };
+    }
 
-      const cleanStatus = (targetEq.status || '').toString().trim().replace(/\s+/g, '');
+    const displaySerial = (targetEq.serial || targetEq.serialNumber || targetEq['시리얼넘버'] || rawSerial).toString().trim();
 
-      if (action === 'apply') {
-        if (['대여중', '대여신청', '사용중'].includes(cleanStatus)) {
-          alert(`⚠️ [실물 현황 불일치 감지]\n\n구글 시트 상에는 '대여중'으로 등록되어 있으나, 실물 QR 스캔이 확인되었습니다.\n\n해당 장비를 신청 목록에 추가합니다.`);
-        }
-        setSelectedEquipments(prev => {
-          const exists = prev.some(eq => (eq.serial || eq.id) === (targetEq.serial || targetEq.id));
-          if (exists) return prev;
-          const updated = [...prev, targetEq];
-          const serials = updated.map(eq => (eq.serial || eq.serialNumber || '').toString().trim()).filter(Boolean);
-          setStoredCartSerials(serials);
-          console.log('📱 [QR 장바구니] 장비 추가, 현재 카트:', serials);
-          return updated;
+    logSearchHistory({
+      email: user?.email || '미인증/확인중',
+      userName: user?.name || '사용자',
+      accessType: effectiveAction === 'apply' ? 'QR_대여신청' : 'QR_반납',
+      query: rawSerial,
+      equipmentName: targetEq.name,
+      applied: false
+    });
+
+    if (effectiveAction === 'apply') {
+      const alreadyExists = selectedEquipments.some((eq) => {
+        const s = (eq.serial || eq.serialNumber || eq['시리얼넘버'] || '').toString().replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+        return s ? s === cleanScanned : eq.id === targetEq.id;
+      });
+      if (alreadyExists) {
+        return { ok: false, tone: 'warning', message: `ℹ️ 이미 대여 신청 목록에 담겨 있습니다: ${targetEq.name} (${displaySerial})` };
+      }
+
+      const discrepancy = isEquipmentCurrentlyInUse(targetEq.status);
+      if (discrepancy && source === 'url') {
+        alert(`⚠️ [실물 현황 불일치 감지]\n\n구글 시트 상에는 '대여중'으로 등록되어 있으나, 실물 QR 스캔이 확인되었습니다.\n\n해당 장비를 신청 목록에 추가합니다.`);
+      }
+
+      setSelectedEquipments((prev) => {
+        const exists = prev.some((eq) => {
+          const s = (eq.serial || eq.serialNumber || eq['시리얼넘버'] || '').toString().replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+          return s ? s === cleanScanned : eq.id === targetEq.id;
         });
+        if (exists) return prev;
+        const updated = [...prev, targetEq];
+        const serials = updated.map((eq) => (eq.serial || eq.serialNumber || eq['시리얼넘버'] || '').toString().trim()).filter(Boolean);
+        setStoredSerialList('qr_cart_serials', serials);
+        return updated;
+      });
+
+      if (source === 'url') {
         setShowApplicationForm(true);
         setApplicationFormState('expanded');
-
-        // URL에서 QR 파라미터 즉시 제거하여 중복 스캔 방지
-        window.history.replaceState(null, '', window.location.pathname);
-      } else if (action === 'return') {
-        const isCurrentlyInUse = ['대여중', '대여신청', '사용중', '대여중/신청', '대여중(신청됨)'].includes(cleanStatus);
-        const isUnavailable = ['사용불가', '대여불가', '고장', '폐기', '분실'].some(k => cleanStatus.includes(k));
-        if (isCurrentlyInUse) {
-          // 💡 사파리 confirm 차단 방지: React 인앱 모달을 띄워 사용자 명시 터치로 안전하게 반납 처리
-          setQrReturnTarget(targetEq);
-        } else if (isUnavailable) {
-          alert(`⚠️ 현재 '사용불가' 상태의 장비입니다.`);
-          window.history.replaceState(null, '', window.location.pathname);
-        } else {
-          alert(`ℹ️ 이미 반납 완료되어 보관 중인 장비입니다.`);
-          window.history.replaceState(null, '', window.location.pathname);
-        }
-      }
-    } else {
-      // 🎯 CASE 2: 장비를 아직 못 찾은 경우
-      // 만약 아직 백그라운드 서버 데이터 로딩 중이라면,
-      // ❌ 절대 "미등록장비"로 미리 로그를 남기지 않고, 최신 데이터가 도착할 때까지 대기!
-      if (!serverEquipmentsLoaded || loadingEquipments) {
-        console.log(`⏳ [QR 스캔 대기] 장비(${scannedSerial})를 캐시에서 찾지 못해 최신 서버 장비 데이터를 기다리는 중입니다...`);
-        return;
       }
 
-      setQrCheckingStatus(false);
-      // 서버 최신 데이터 로딩이 완전히 끝났는데도(serverEquipmentsLoaded === true) 없는 경우에만 최종 미등록 처리
-      hasLoggedQrScanRef.current = cleanScanned;
-      logSearchHistory({
-        email: user?.email || '미인증/확인중',
-        userName: user?.name || '사용자',
-        accessType: action === 'apply' ? 'QR_대여신청' : (action === 'return' ? 'QR_반납' : 'QR_스캔'),
-        query: scannedSerial,
-        equipmentName: `미등록장비(S/N: ${scannedSerial})`,
-        applied: false
-      });
-      alert(`⚠️ 등록되지 않은 시리얼 번호입니다: ${scannedSerial}`);
-      window.history.replaceState(null, '', window.location.pathname);
+      return {
+        ok: true,
+        tone: 'success',
+        message: discrepancy
+          ? `⚠️ [실물 불일치·대여 추가] ${targetEq.name} (${displaySerial})`
+          : `✅ [대여 추가] ${targetEq.name} (${displaySerial})`
+      };
     }
-  }, [allEquipments, loadingEquipments, serverEquipmentsLoaded, user?.email, user?.name]);
+
+    // effectiveAction === 'return'
+    if (isEquipmentUnavailable(targetEq.status)) {
+      return { ok: false, tone: 'error', message: `⚠️ 현재 '사용불가' 상태의 장비입니다: ${targetEq.name} (${displaySerial})` };
+    }
+    if (!isEquipmentCurrentlyInUse(targetEq.status)) {
+      return { ok: false, tone: 'warning', message: `ℹ️ 이미 반납 완료되어 보관 중인 장비입니다: ${targetEq.name} (${displaySerial})` };
+    }
+
+    const alreadyInReturn = qrReturnList.some((eq) => {
+      const s = (eq.serial || eq.serialNumber || eq['시리얼넘버'] || '').toString().replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+      return s ? s === cleanScanned : eq.id === targetEq.id;
+    });
+    if (alreadyInReturn) {
+      if (source === 'url') setShowQrReturnModal(true);
+      return { ok: false, tone: 'warning', message: `ℹ️ 이미 반납 목록에 담겨 있습니다: ${targetEq.name} (${displaySerial})` };
+    }
+
+    setQrReturnList((prev) => {
+      const exists = prev.some((eq) => {
+        const s = (eq.serial || eq.serialNumber || eq['시리얼넘버'] || '').toString().replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+        return s ? s === cleanScanned : eq.id === targetEq.id;
+      });
+      if (exists) return prev;
+      const updated = [...prev, targetEq];
+      const serials = updated.map((eq) => (eq.serial || eq.serialNumber || eq['시리얼넘버'] || '').toString().trim()).filter(Boolean);
+      setStoredSerialList('qr_return_serials', serials);
+      return updated;
+    });
+
+    if (source === 'url') {
+      setShowQrReturnModal(true);
+    }
+
+    return {
+      ok: true,
+      tone: 'success',
+      message: `✅ [반납 추가] ${targetEq.name} (${displaySerial})`
+    };
+  }, [allEquipments, lockedQrAction, qrReturnList, selectedEquipments, user?.email, user?.name]);
+
+  // 📷 카메라에서 읽은 원본 문자열 처리
+  const handleCameraScanRaw = useCallback((rawText, preferredMode) => {
+    const parsed = parseQrPayload(rawText);
+    return processQrAction({
+      action: parsed.action || preferredMode,
+      serial: parsed.serial,
+      source: 'camera'
+    });
+  }, [processQrAction]);
+
+  // 🔴 QR 반납 목록 일괄 반납 실행
+  const handleQrBatchReturn = async () => {
+    if (qrReturnList.length === 0 || qrReturnLoading) return;
+    setQrReturnLoading(true);
+    let successCount = 0;
+    const failedItems = [];
+
+    for (let i = 0; i < qrReturnList.length; i++) {
+      const item = qrReturnList[i];
+      setQrReturnProgress(`${i + 1} / ${qrReturnList.length} 처리 중... (${item.name})`);
+      try {
+        await returnEquipment(item);
+        successCount++;
+      } catch (err) {
+        failedItems.push({ item, error: err.message });
+      }
+      if (i < qrReturnList.length - 1) {
+        await new Promise((resolve) => setTimeout(resolve, 350));
+      }
+    }
+
+    setQrReturnProgress('');
+    setQrReturnLoading(false);
+
+    if (failedItems.length === 0) {
+      setQrReturnList([]);
+      setStoredSerialList('qr_return_serials', []);
+      setShowQrReturnModal(false);
+      clearCache(CACHE_KEYS.EQUIPMENT);
+      window.history.replaceState(null, '', window.location.pathname);
+      alert(`✅ 총 ${successCount}개 장비의 반납 처리가 완료되었습니다.`);
+      window.location.href = window.location.pathname;
+    } else {
+      const remaining = failedItems.map((f) => f.item);
+      setQrReturnList(remaining);
+      const remainingSerials = remaining.map((eq) => (eq.serial || eq.serialNumber || eq['시리얼넘버'] || '').toString().trim()).filter(Boolean);
+      setStoredSerialList('qr_return_serials', remainingSerials);
+      if (successCount > 0) {
+        clearCache(CACHE_KEYS.EQUIPMENT);
+      }
+      alert(`⚠️ 반납 처리 결과\n성공: ${successCount}개 / 실패: ${failedItems.length}개\n실패 사유: ${failedItems[0].error}`);
+    }
+  };
+
+  // 📱 기존 저장된 장바구니/반납 목록 복원 (대여 신청 & 반납 상호 배타적 복원)
+  const hasRestoredQrListsRef = useRef(false);
+  useEffect(() => {
+    if (!allEquipments || allEquipments.length === 0) return;
+
+    const findBySerial = (serial) => {
+      const cleanSaved = (serial || '').toString().replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+      return allEquipments.find((item) => {
+        const s = (item.serial || item.serialNumber || item['시리얼넘버'] || '').toString();
+        return s.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() === cleanSaved;
+      });
+    };
+
+    const savedCartSerials = getStoredSerialList('qr_cart_serials');
+    const savedReturnSerials = getStoredSerialList('qr_return_serials');
+
+    if (savedCartSerials.length > 0 && !hasRestoredQrListsRef.current) {
+      hasRestoredQrListsRef.current = true;
+      const restored = savedCartSerials.map(findBySerial).filter(Boolean);
+      if (restored.length > 0) {
+        setSelectedEquipments(restored);
+      }
+      return;
+    }
+
+    if (savedReturnSerials.length > 0 && serverEquipmentsLoaded && !hasRestoredQrListsRef.current) {
+      hasRestoredQrListsRef.current = true;
+      const restored = savedReturnSerials
+        .map(findBySerial)
+        .filter((item) => item && isEquipmentCurrentlyInUse(item.status));
+      setQrReturnList(restored);
+      setStoredSerialList(
+        'qr_return_serials',
+        restored.map((eq) => (eq.serial || eq.serialNumber || eq['시리얼넘버'] || '').toString().trim()).filter(Boolean)
+      );
+      if (restored.length > 0) {
+        setShowQrReturnModal(true);
+      }
+    }
+  }, [allEquipments, serverEquipmentsLoaded]);
+
+  // 📱 듀얼 QR 스캔 URL 파라미터 감지 (action=apply / action=return)
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const action = (params.get('action') || params.get('scan_action') || 'apply').toLowerCase();
+    const scannedSerial = params.get('serial') || params.get('scan') || params.get('sn');
+
+    if (!scannedSerial) return;
+
+    const cleanScanned = scannedSerial.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+    const scanKey = `${action}:${cleanScanned}`;
+
+    // 이미 처리 완료된 스캔이면 중복 처리 방지
+    if (hasLoggedQrScanRef.current === scanKey) {
+      return;
+    }
+
+    // 💡 QR 반납은 로컬 캐시 오판 방지를 위해 최신 서버 데이터가 도착할 때까지 대기
+    if (action === 'return' && !serverEquipmentsLoaded) {
+      setQrCheckingStatus(true);
+      return;
+    }
+
+    // 장비가 아직 캐시에 없는 경우 최신 서버 데이터 대기
+    const targetExists = (allEquipments || []).some((item) => {
+      const s = (item.serial || item.serialNumber || item['시리얼넘버'] || '').toString();
+      return s.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() === cleanScanned;
+    });
+    if (!targetExists && (!serverEquipmentsLoaded || loadingEquipments)) {
+      console.log(`⏳ [QR 스캔 대기] 장비(${scannedSerial}) 최신 서버 데이터를 기다리는 중입니다...`);
+      return;
+    }
+
+    setQrCheckingStatus(false);
+    hasLoggedQrScanRef.current = scanKey;
+
+    const result = processQrAction({
+      action: action === 'return' ? 'return' : 'apply',
+      serial: scannedSerial,
+      source: 'url'
+    });
+
+    if (result && !result.ok && result.message) {
+      alert(result.message);
+    }
+
+    // URL에서 QR 파라미터 즉시 제거하여 새로고침 시 중복 처리 방지
+    window.history.replaceState(null, '', window.location.pathname);
+  }, [allEquipments, loadingEquipments, serverEquipmentsLoaded, processQrAction]);
 
   useEffect(() => {
     const fetchAllCsvData = async () => {
@@ -2187,13 +2361,18 @@ const MainPage = ({ user, onLogout }) => {
   };
 
   const handleEquipmentToggle = (equipment) => {
+    if (qrReturnList.length > 0) {
+      alert('⚠️ 현재 [반납] 대기 목록이 진행 중입니다.\n대여 신청을 하려면 먼저 반납을 완료하거나 반납 목록을 비워주세요.');
+      return;
+    }
     setSelectedEquipments(prev => {
       const isSelected = prev.some(eq => eq.id === equipment.id);
-      if (isSelected) {
-        return prev.filter(eq => eq.id !== equipment.id);
-      } else {
-        return [...prev, equipment];
-      }
+      const updated = isSelected
+        ? prev.filter(eq => eq.id !== equipment.id)
+        : [...prev, equipment];
+      const serials = updated.map(eq => (eq.serial || eq.serialNumber || eq['시리얼넘버'] || '').toString().trim()).filter(Boolean);
+      setStoredSerialList('qr_cart_serials', serials);
+      return updated;
     });
   };
 
@@ -2252,7 +2431,8 @@ const MainPage = ({ user, onLogout }) => {
 
     // Clear selections and hide form
     setSelectedEquipments([]);
-    localStorage.removeItem('qr_cart_serials'); // QR 장바구니 초기화
+    setStoredSerialList('qr_cart_serials', []); // QR 장바구니 초기화
+    clearCache(CACHE_KEYS.EQUIPMENT);
     setShowApplicationForm(false);
   };
 
@@ -2496,7 +2676,30 @@ const MainPage = ({ user, onLogout }) => {
     return (
       <header className={styles.header}>
         <h1 className={styles.headerTitle}>{displayName}님, 환영합니다.</h1>
-        <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+        <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+          <button
+            onClick={() => setShowQrScannerModal(true)}
+            style={{
+              backgroundColor: lockedQrAction === 'return' ? '#dc2626' : (lockedQrAction === 'apply' ? '#0284c7' : '#0f766e'),
+              color: '#ffffff',
+              border: 'none',
+              padding: '6px 12px',
+              borderRadius: '6px',
+              fontSize: '13px',
+              fontWeight: '700',
+              cursor: 'pointer',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '4px',
+              boxShadow: '0 2px 4px rgba(15, 118, 110, 0.25)'
+            }}
+          >
+            {lockedQrAction === 'return'
+              ? `📷 이어서 반납 스캔 (${qrReturnList.length})`
+              : lockedQrAction === 'apply'
+                ? `📷 이어서 대여 스캔 (${selectedEquipments.length})`
+                : '📷 QR 카메라 스캔'}
+          </button>
           <button
             onClick={() => window.open('/label-print', '_blank')}
             style={{
@@ -3073,6 +3276,27 @@ const MainPage = ({ user, onLogout }) => {
               <span>사용중인 장비</span>
             </label>
             <button
+              onClick={() => setShowQrScannerModal(true)}
+              style={{
+                backgroundColor: lockedQrAction === 'return' ? '#dc2626' : (lockedQrAction === 'apply' ? '#0284c7' : '#0f766e'),
+                color: '#ffffff',
+                border: 'none',
+                borderRadius: '6px',
+                padding: '6px 12px',
+                fontSize: '13px',
+                fontWeight: '700',
+                cursor: 'pointer',
+                marginLeft: '8px',
+                whiteSpace: 'nowrap'
+              }}
+            >
+              {lockedQrAction === 'return'
+                ? `📷 반납 스캔 (${qrReturnList.length})`
+                : lockedQrAction === 'apply'
+                  ? `📷 대여 스캔 (${selectedEquipments.length})`
+                  : '📷 QR 스캔'}
+            </button>
+            <button
               onClick={() => window.open('/label-print', '_blank')}
               style={{
                 backgroundColor: '#4f46e5',
@@ -3153,149 +3377,13 @@ const MainPage = ({ user, onLogout }) => {
                     onRemoveEquipment={(equipment) => {
                       setSelectedEquipments(prev => {
                         const updated = prev.filter(eq => (eq.serial || eq.id) !== (equipment.serial || equipment.id));
-                        const serials = updated.map(eq => (eq.serial || eq.serialNumber || '').toString().trim()).filter(Boolean);
-                        if (serials.length > 0) {
-                          localStorage.setItem('qr_cart_serials', JSON.stringify(serials));
-                        } else {
-                          localStorage.removeItem('qr_cart_serials');
-                        }
+                        const serials = updated.map(eq => (eq.serial || eq.serialNumber || eq['시리얼넘버'] || '').toString().trim()).filter(Boolean);
+                        setStoredSerialList('qr_cart_serials', serials);
                         return updated;
                       });
                     }}
                   />
                 )}
-              </div>
-            )}
-
-            {/* 📱 QR 반납 시 최신 서버 대여 상태 확인 대기 안내 */}
-            {qrCheckingStatus && !qrReturnTarget && (
-              <div style={{
-                position: 'fixed',
-                top: 0,
-                left: 0,
-                right: 0,
-                bottom: 0,
-                backgroundColor: 'rgba(15, 23, 42, 0.45)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                zIndex: 9998,
-                padding: '16px',
-                backdropFilter: 'blur(2px)'
-              }}>
-                <div style={{
-                  background: '#ffffff',
-                  borderRadius: '14px',
-                  padding: '20px 24px',
-                  maxWidth: '320px',
-                  width: '100%',
-                  boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.15)',
-                  textAlign: 'center',
-                  fontSize: '14px',
-                  fontWeight: '700',
-                  color: '#1e293b'
-                }}>
-                  🔄 최신 장비 대여 상태 확인 중...
-                </div>
-              </div>
-            )}
-
-            {/* 📱 사파리/모바일 호환 QR 반납 확인 전용 인앱 모달 */}
-            {qrReturnTarget && (
-              <div style={{
-                position: 'fixed',
-                top: 0,
-                left: 0,
-                right: 0,
-                bottom: 0,
-                backgroundColor: 'rgba(15, 23, 42, 0.65)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                zIndex: 9999,
-                padding: '16px',
-                backdropFilter: 'blur(3px)'
-              }}>
-                <div style={{
-                  background: '#ffffff',
-                  borderRadius: '16px',
-                  padding: '24px',
-                  maxWidth: '380px',
-                  width: '100%',
-                  boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.2), 0 10px 10px -5px rgba(0, 0, 0, 0.04)',
-                  textAlign: 'center'
-                }}>
-                  <div style={{ fontSize: '42px', marginBottom: '12px' }}>📦</div>
-                  <h3 style={{ fontSize: '18px', fontWeight: '800', color: '#0f172a', margin: '0 0 8px 0' }}>
-                    장비 반납 확인
-                  </h3>
-                  <p style={{ fontSize: '13px', color: '#475569', margin: '0 0 16px 0', lineHeight: '1.5' }}>
-                    아래 장비의 대여를 종료하고<br />
-                    <strong>반납 완료</strong> 처리하시겠습니까?
-                  </p>
-                  <div style={{ background: '#f8fafc', borderRadius: '10px', padding: '12px', border: '1px solid #e2e8f0', marginBottom: '20px', textAlign: 'left' }}>
-                    <div style={{ fontSize: '13px', fontWeight: '700', color: '#1e293b', marginBottom: '4px' }}>
-                      {qrReturnTarget.name}
-                    </div>
-                    <div style={{ fontSize: '12px', color: '#64748b', fontFamily: 'monospace' }}>
-                      S/N: {qrReturnTarget.serial || qrReturnTarget.serialNumber}
-                    </div>
-                  </div>
-                  <div style={{ display: 'flex', gap: '8px' }}>
-                    <button
-                      disabled={qrReturnLoading}
-                      onClick={() => {
-                        setQrReturnTarget(null);
-                        hasLoggedQrScanRef.current = false;
-                        window.history.replaceState(null, '', window.location.pathname);
-                      }}
-                      style={{
-                        flex: 1,
-                        padding: '12px',
-                        borderRadius: '8px',
-                        border: '1px solid #cbd5e1',
-                        background: '#f1f5f9',
-                        color: '#475569',
-                        fontSize: '14px',
-                        fontWeight: '600',
-                        cursor: 'pointer'
-                      }}
-                    >
-                      취소
-                    </button>
-                    <button
-                      disabled={qrReturnLoading}
-                      onClick={async () => {
-                        setQrReturnLoading(true);
-                        try {
-                          await returnEquipment(qrReturnTarget);
-                          clearCache(CACHE_KEYS.EQUIPMENT);
-                          const displaySerial = qrReturnTarget.serial || qrReturnTarget.serialNumber || qrReturnTarget['시리얼넘버'] || '';
-                          window.history.replaceState(null, '', window.location.pathname);
-                          alert(`✅ ${qrReturnTarget.name} (${displaySerial}) 반납 처리가 완료되었습니다.`);
-                          window.location.href = window.location.pathname;
-                        } catch (err) {
-                          alert(`반납 실패: ${err.message}`);
-                          setQrReturnLoading(false);
-                        }
-                      }}
-                      style={{
-                        flex: 1.3,
-                        padding: '12px',
-                        borderRadius: '8px',
-                        border: 'none',
-                        background: '#2563eb',
-                        color: '#ffffff',
-                        fontSize: '14px',
-                        fontWeight: '700',
-                        cursor: qrReturnLoading ? 'not-allowed' : 'pointer',
-                        opacity: qrReturnLoading ? 0.7 : 1
-                      }}
-                    >
-                      {qrReturnLoading ? '처리 중...' : '🔴 반납 완료'}
-                    </button>
-                  </div>
-                </div>
               </div>
             )}
 
@@ -3380,6 +3468,361 @@ const MainPage = ({ user, onLogout }) => {
             {/* PDF 뷰어 (JPG 이미지가 없을 때만) - 제거됨 (GAS 방식 사용) */}
           </div>
         )}
+
+        {/* 📱 최상위 레이어: QR 반납 시 최신 서버 대여 상태 확인 대기 안내 */}
+        {qrCheckingStatus && (
+          <div style={{
+            position: 'fixed',
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: 'rgba(15, 23, 42, 0.45)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 9998,
+            padding: '16px',
+            backdropFilter: 'blur(2px)'
+          }}>
+            <div style={{
+              background: '#ffffff',
+              borderRadius: '14px',
+              padding: '20px 24px',
+              maxWidth: '320px',
+              width: '100%',
+              boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.15)',
+              textAlign: 'center',
+              fontSize: '14px',
+              fontWeight: '700',
+              color: '#1e293b'
+            }}>
+              🔄 최신 장비 대여 상태 확인 중...
+            </div>
+          </div>
+        )}
+
+        {/* 📱 최상위 레이어: 접어둔 QR 반납 대기 목록 플로팅 바 */}
+        {qrReturnList.length > 0 && !showQrReturnModal && !showQrScannerModal && (
+          <div style={{
+            position: 'fixed',
+            bottom: '18px',
+            left: '50%',
+            transform: 'translateX(-50%)',
+            zIndex: 9990,
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            background: '#1e293b',
+            color: '#ffffff',
+            padding: '10px 14px',
+            borderRadius: '999px',
+            boxShadow: '0 10px 25px rgba(15, 23, 42, 0.35)',
+            maxWidth: '94vw'
+          }}>
+            <button
+              onClick={() => setShowQrReturnModal(true)}
+              style={{
+                border: 'none',
+                background: '#dc2626',
+                color: '#ffffff',
+                padding: '7px 14px',
+                borderRadius: '999px',
+                fontSize: '13px',
+                fontWeight: '800',
+                cursor: 'pointer',
+                whiteSpace: 'nowrap'
+              }}
+            >
+              🔴 반납 대기 목록 ({qrReturnList.length}개)
+            </button>
+            <button
+              onClick={() => setShowQrScannerModal(true)}
+              style={{
+                border: '1px solid rgba(255,255,255,0.35)',
+                background: 'transparent',
+                color: '#ffffff',
+                padding: '7px 12px',
+                borderRadius: '999px',
+                fontSize: '12.5px',
+                fontWeight: '700',
+                cursor: 'pointer',
+                whiteSpace: 'nowrap'
+              }}
+            >
+              📷 이어서 스캔
+            </button>
+          </div>
+        )}
+
+        {/* 📱 최상위 레이어: QR 연속 반납 대기 목록 모달 */}
+        {showQrReturnModal && qrReturnList.length > 0 && (
+          <div style={{
+            position: 'fixed',
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: 'rgba(15, 23, 42, 0.65)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 9999,
+            padding: '14px',
+            backdropFilter: 'blur(3px)'
+          }}>
+            <div style={{
+              background: '#ffffff',
+              borderRadius: '16px',
+              width: '100%',
+              maxWidth: '430px',
+              maxHeight: '88vh',
+              display: 'flex',
+              flexDirection: 'column',
+              overflow: 'hidden',
+              boxShadow: '0 20px 35px rgba(0, 0, 0, 0.25)'
+            }}>
+              <div style={{
+                padding: '16px 18px',
+                background: '#dc2626',
+                color: '#ffffff',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between'
+              }}>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: '17px', fontWeight: '800' }}>
+                    📦 반납 대기 목록 ({qrReturnList.length}개)
+                  </h3>
+                  <div style={{ fontSize: '11.5px', opacity: 0.92, marginTop: '2px' }}>
+                    반납 QR을 연속 스캔해 여러 장비를 한 번에 반납할 수 있습니다
+                  </div>
+                </div>
+                <button
+                  disabled={qrReturnLoading}
+                  onClick={() => setShowQrReturnModal(false)}
+                  style={{
+                    border: 'none',
+                    background: 'rgba(255,255,255,0.2)',
+                    color: '#ffffff',
+                    borderRadius: '8px',
+                    padding: '6px 10px',
+                    fontSize: '12px',
+                    fontWeight: '700',
+                    cursor: 'pointer'
+                  }}
+                >
+                  접기
+                </button>
+              </div>
+
+              <div style={{ padding: '14px 16px', overflowY: 'auto', flex: 1, background: '#f8fafc' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  {qrReturnList.map((item, idx) => {
+                    const sn = item.serial || item.serialNumber || item['시리얼넘버'] || '';
+                    return (
+                      <div
+                        key={sn || idx}
+                        style={{
+                          background: '#ffffff',
+                          borderRadius: '10px',
+                          padding: '11px 12px',
+                          border: '1px solid #e2e8f0',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '10px'
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: '13.5px', fontWeight: '700', color: '#0f172a' }}>
+                            {idx + 1}. {item.name || item['제품명']}
+                          </div>
+                          <div style={{ fontSize: '12px', color: '#64748b', fontFamily: 'monospace', marginTop: '2px' }}>
+                            S/N: {sn}
+                          </div>
+                          {(item.assignee || item.partnerName) && (
+                            <div style={{ fontSize: '11.5px', color: '#475569', marginTop: '3px' }}>
+                              {item.assignee ? `담당: ${item.assignee}` : ''}
+                              {item.assignee && item.partnerName ? ' · ' : ''}
+                              {item.partnerName ? `파트너: ${item.partnerName}` : ''}
+                            </div>
+                          )}
+                        </div>
+                        <button
+                          disabled={qrReturnLoading}
+                          onClick={() => {
+                            setQrReturnList((prev) => {
+                              const updated = prev.filter((eq) => (eq.serial || eq.id) !== (item.serial || item.id));
+                              const serials = updated.map((eq) => (eq.serial || eq.serialNumber || eq['시리얼넘버'] || '').toString().trim()).filter(Boolean);
+                              setStoredSerialList('qr_return_serials', serials);
+                              if (updated.length === 0) setShowQrReturnModal(false);
+                              return updated;
+                            });
+                          }}
+                          style={{
+                            border: 'none',
+                            background: '#f1f5f9',
+                            color: '#64748b',
+                            borderRadius: '6px',
+                            width: '28px',
+                            height: '28px',
+                            fontSize: '13px',
+                            fontWeight: '700',
+                            cursor: 'pointer',
+                            flexShrink: 0
+                          }}
+                          title="목록에서 제거"
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {qrReturnProgress && (
+                <div style={{
+                  padding: '8px 16px',
+                  background: '#eff6ff',
+                  color: '#1d4ed8',
+                  fontSize: '12.5px',
+                  fontWeight: '700',
+                  borderTop: '1px solid #bfdbfe',
+                  textAlign: 'center'
+                }}>
+                  ⏳ {qrReturnProgress}
+                </div>
+              )}
+
+              <div style={{
+                padding: '12px 16px',
+                borderTop: '1px solid #e2e8f0',
+                background: '#ffffff',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '8px'
+              }}>
+                <div style={{ display: 'flex', gap: '8px' }}>
+                  <button
+                    disabled={qrReturnLoading}
+                    onClick={() => {
+                      setShowQrReturnModal(false);
+                      setShowQrScannerModal(true);
+                    }}
+                    style={{
+                      flex: 1.2,
+                      padding: '10px',
+                      borderRadius: '8px',
+                      border: '1px solid #dc2626',
+                      background: '#fef2f2',
+                      color: '#b91c1c',
+                      fontSize: '13px',
+                      fontWeight: '700',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    📷 이어서 반납 스캔
+                  </button>
+                  <button
+                    disabled={qrReturnLoading}
+                    onClick={() => {
+                      setQrReturnList([]);
+                      setStoredSerialList('qr_return_serials', []);
+                      setShowQrReturnModal(false);
+                      hasLoggedQrScanRef.current = false;
+                    }}
+                    style={{
+                      flex: 0.9,
+                      padding: '10px',
+                      borderRadius: '8px',
+                      border: '1px solid #cbd5e1',
+                      background: '#f1f5f9',
+                      color: '#475569',
+                      fontSize: '13px',
+                      fontWeight: '600',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    목록 비우기
+                  </button>
+                </div>
+                <button
+                  disabled={qrReturnLoading}
+                  onClick={handleQrBatchReturn}
+                  style={{
+                    width: '100%',
+                    padding: '12px',
+                    borderRadius: '8px',
+                    border: 'none',
+                    background: '#dc2626',
+                    color: '#ffffff',
+                    fontSize: '14.5px',
+                    fontWeight: '800',
+                    cursor: qrReturnLoading ? 'not-allowed' : 'pointer',
+                    opacity: qrReturnLoading ? 0.7 : 1
+                  }}
+                >
+                  {qrReturnLoading ? '반납 처리 중...' : `🔴 일괄 반납 완료 (${qrReturnList.length}개)`}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* 📷 최상위 레이어: 인앱 카메라 연속 QR 스캐너 모달 */}
+        <QrCameraScannerModal
+          isOpen={showQrScannerModal}
+          lockedAction={lockedQrAction}
+          scannedItems={lockedQrAction === 'return' ? qrReturnList : selectedEquipments}
+          onScanRaw={handleCameraScanRaw}
+          onRemoveItem={(item) => {
+            const targetSn = (item.serial || item.serialNumber || item['시리얼넘버'] || '').toString().replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+            if (lockedQrAction === 'return') {
+              setQrReturnList((prev) => {
+                const updated = prev.filter((eq) => {
+                  const sn = (eq.serial || eq.serialNumber || eq['시리얼넘버'] || '').toString().replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+                  return sn ? sn !== targetSn : eq.id !== item.id;
+                });
+                const serials = updated.map((eq) => (eq.serial || eq.serialNumber || eq['시리얼넘버'] || '').toString().trim()).filter(Boolean);
+                setStoredSerialList('qr_return_serials', serials);
+                return updated;
+              });
+            } else {
+              setSelectedEquipments((prev) => {
+                const updated = prev.filter((eq) => {
+                  const sn = (eq.serial || eq.serialNumber || eq['시리얼넘버'] || '').toString().replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+                  return sn ? sn !== targetSn : eq.id !== item.id;
+                });
+                const serials = updated.map((eq) => (eq.serial || eq.serialNumber || eq['시리얼넘버'] || '').toString().trim()).filter(Boolean);
+                setStoredSerialList('qr_cart_serials', serials);
+                return updated;
+              });
+            }
+          }}
+          onClearList={() => {
+            if (lockedQrAction === 'return') {
+              setQrReturnList([]);
+              setStoredSerialList('qr_return_serials', []);
+            } else {
+              setSelectedEquipments([]);
+              setStoredSerialList('qr_cart_serials', []);
+              setShowApplicationForm(false);
+            }
+            hasLoggedQrScanRef.current = false;
+          }}
+          onProceed={() => {
+            setShowQrScannerModal(false);
+            if (lockedQrAction === 'return') {
+              setShowQrReturnModal(true);
+            } else if (lockedQrAction === 'apply') {
+              setShowApplicationForm(true);
+              setApplicationFormState('expanded');
+            }
+          }}
+          onClose={() => setShowQrScannerModal(false)}
+        />
       </div>
     </div>
   );
