@@ -51,6 +51,24 @@ const playSound = (type) => {
   }
 };
 
+const EMPTY_LOC_AUDIT = {
+  serials: new Set(),
+  logs: [],
+  timeMap: {}
+};
+
+const getExpectedEquipmentsForLocation = (equipments, location) => {
+  if (!location) return [];
+  const locLower = location.toLowerCase();
+  return equipments.filter(eq => {
+    const isLocMatch = (eq.location || '').toLowerCase() === locLower;
+    const cleanStatus = (eq.status || '').replace(/\s+/g, '').toLowerCase();
+    const isCheckedOut = ['대여중', '대여신청', '사용중'].some(s => cleanStatus.includes(s.toLowerCase()));
+    const isUnusable = ['사용불가', '대여불가', '고장', '폐기', '불량', 'rma'].some(s => cleanStatus.includes(s.toLowerCase()));
+    return isLocMatch && !isCheckedOut && !isUnusable;
+  });
+};
+
 const InventoryAuditPage = () => {
   const navigate = useNavigate();
   const inputRef = useRef(null);
@@ -69,18 +87,23 @@ const InventoryAuditPage = () => {
   });
   const [cameraFlashBoxes, setCameraFlashBoxes] = useState([]); // [{ id, label, rect, videoWidth, videoHeight, expiresAt }]
   const [recentMatchedSerials, setRecentMatchedSerials] = useState(new Set());
-  const [scannedTimeMap, setScannedTimeMap] = useState({}); // { [cleanSerial]: timeString }
   const [scanInputText, setScanInputText] = useState('');
-  const [scannedSerialsSet, setScannedSerialsSet] = useState(new Set());
-  const [scannedLogs, setScannedLogs] = useState([]); // { serial, rawSerial, timestamp }
+  // 📍 장소(1~N)별 실사 스캔 데이터 저장소: { [location]: { serials: Set, logs: Array, timeMap: Object } }
+  const [auditDataByLocation, setAuditDataByLocation] = useState({});
   const [activeTab, setActiveTab] = useState('checklist'); // 'checklist' | 'unexpected'
   const [isSaving, setIsSaving] = useState(false);
   const cameraContainerRef = useRef(null);
-  const scannedSerialsRef = useRef(scannedSerialsSet);
+  const auditDataByLocationRef = useRef(auditDataByLocation);
+  const selectedLocationRef = useRef(selectedLocation);
 
   useEffect(() => {
-    scannedSerialsRef.current = scannedSerialsSet;
-  }, [scannedSerialsSet]);
+    selectedLocationRef.current = selectedLocation;
+  }, [selectedLocation]);
+
+  const currentLocAudit = auditDataByLocation[selectedLocation] || EMPTY_LOC_AUDIT;
+  const scannedSerialsSet = currentLocAudit.serials;
+  const scannedLogs = currentLocAudit.logs;
+  const scannedTimeMap = currentLocAudit.timeMap;
 
   // 장비 데이터 수신
   useEffect(() => {
@@ -252,21 +275,52 @@ const InventoryAuditPage = () => {
   }, [availableLocations, selectedLocation]);
 
   // 실사 대상 위치에 보관 중이어야 하는 기준 장비 목록 (Expected List)
-  const expectedEquipments = useMemo(() => {
-    if (!selectedLocation) return [];
-    return allEquipments.filter(eq => {
-      const isLocMatch = eq.location.toLowerCase() === selectedLocation.toLowerCase();
-      const cleanStatus = (eq.status || '').replace(/\s+/g, '').toLowerCase();
+  const expectedEquipments = useMemo(
+    () => getExpectedEquipmentsForLocation(allEquipments, selectedLocation),
+    [allEquipments, selectedLocation]
+  );
 
-      // 1. 외부 반출/사용중 상태 제외
-      const isCheckedOut = ['대여중', '대여신청', '사용중'].some(s => cleanStatus.includes(s.toLowerCase()));
+  // 장소 1 ~ N 전체별 스캔 현황 집계 (찍힌 개수 / 예상 개수)
+  const locationSummaryList = useMemo(() => {
+    return availableLocations.map((loc, idx) => {
+      const expected = getExpectedEquipmentsForLocation(allEquipments, loc);
+      const locAudit = auditDataByLocation[loc] || EMPTY_LOC_AUDIT;
+      const scannedCleanSet = new Set(
+        Array.from(locAudit.serials).map(s => s.replace(/[^a-zA-Z0-9]/g, '').toLowerCase())
+      );
+      let matchedCount = 0;
+      expected.forEach(eq => {
+        const cleanS = eq.serial.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+        if (scannedCleanSet.has(cleanS)) matchedCount++;
+      });
+      const scannedCount = locAudit.serials.size;
+      const expectedCount = expected.length;
+      const isComplete = expectedCount > 0 && matchedCount === expectedCount;
 
-      // 2. 사용 불가 / 고장 / 폐기 / 불량 / RMA 상태 제외 (스킵)
-      const isUnusable = ['사용불가', '대여불가', '고장', '폐기', '불량', 'rma'].some(s => cleanStatus.includes(s.toLowerCase()));
-
-      return isLocMatch && !isCheckedOut && !isUnusable;
+      return {
+        index: idx + 1,
+        location: loc,
+        expectedCount,
+        matchedCount,
+        scannedCount,
+        isComplete
+      };
     });
-  }, [allEquipments, selectedLocation]);
+  }, [availableLocations, allEquipments, auditDataByLocation]);
+
+  const totalAuditStats = useMemo(() => {
+    return locationSummaryList.reduce(
+      (acc, cur) => ({
+        totalExpected: acc.totalExpected + cur.expectedCount,
+        totalMatched: acc.totalMatched + cur.matchedCount,
+        totalScanned: acc.totalScanned + cur.scannedCount,
+        completedLocations: acc.completedLocations + (cur.isComplete ? 1 : 0)
+      }),
+      { totalExpected: 0, totalMatched: 0, totalScanned: 0, completedLocations: 0 }
+    );
+  }, [locationSummaryList]);
+
+  const currentLocationIdx = availableLocations.indexOf(selectedLocation);
 
   // 실사 자동 대조 분류 (Matched, Missing, Unexpected)
   const auditAnalysis = useMemo(() => {
@@ -344,23 +398,45 @@ const InventoryAuditPage = () => {
     return () => clearInterval(timer);
   }, [cameraFlashBoxes.length]);
 
-  // 실사 시작 (일반 또는 카메라 멀티 스캔 동시 시작)
+  // 실사 시작 (기존 장소별 스캔 데이터 유지, 필요 시 초기화 버튼 별도 제공)
   const handleStartAudit = (openCamera = false) => {
-    const emptySet = new Set();
-    scannedSerialsRef.current = emptySet;
     setIsAuditing(true);
     setIsCameraActive(Boolean(openCamera));
-    setScannedSerialsSet(emptySet);
-    setScannedLogs([]);
-    setScannedTimeMap({});
     setCameraFlashBoxes([]);
-    setRecentMatchedSerials(new Set());
     setScanInputText('');
     setActiveTab('checklist');
     if (!openCamera) {
       setTimeout(() => {
         if (inputRef.current) inputRef.current.focus();
       }, 100);
+    }
+  };
+
+  // 전체/현재 장소 실사 기록 초기화
+  const handleResetAuditData = (onlyCurrent = false) => {
+    if (onlyCurrent) {
+      const loc = selectedLocationRef.current;
+      const nextMap = { ...auditDataByLocationRef.current };
+      delete nextMap[loc];
+      auditDataByLocationRef.current = nextMap;
+      setAuditDataByLocation(nextMap);
+    } else {
+      auditDataByLocationRef.current = {};
+      setAuditDataByLocation({});
+    }
+    setCameraFlashBoxes([]);
+    setRecentMatchedSerials(new Set());
+  };
+
+  // 장소 1 ~ N 전환 (실사 진행 중에도 끊김 없이 즉시 전환)
+  const handleSelectLocation = (loc) => {
+    selectedLocationRef.current = loc;
+    setSelectedLocation(loc);
+    setCameraFlashBoxes([]);
+    if (isAuditing && !isCameraActive && inputRef.current) {
+      setTimeout(() => {
+        if (inputRef.current) inputRef.current.focus();
+      }, 50);
     }
   };
 
@@ -371,8 +447,10 @@ const InventoryAuditPage = () => {
     setCameraFlashBoxes([]);
   };
 
-  // 스캔 시리얼 처리 (URL QR 코드 & 일반 바코드 모두 호환, 배치 다중 스캔 안전)
+  // 스캔 시리얼 처리 (현재 선택된 장소 기준 저장, URL QR 코드 & 일반 바코드 모두 호환, 배치 다중 스캔 안전)
   const processScannedSerial = useCallback((inputSerial, { silentDuplicate = false } = {}) => {
+    const activeLoc = selectedLocationRef.current;
+    const activeExpected = getExpectedEquipmentsForLocation(allEquipments, activeLoc);
     const extracted = extractSerialFromScannedCode(inputSerial);
     const trimmed = (extracted || '').trim();
     if (!trimmed) return null;
@@ -380,9 +458,11 @@ const InventoryAuditPage = () => {
     const cleanInput = trimmed.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
     if (!cleanInput) return null;
 
-    // 중복 체크 (ref 기반으로 한 프레임 다중 감지 시에도 정합성 유지)
+    const prevLocAudit = auditDataByLocationRef.current[activeLoc] || EMPTY_LOC_AUDIT;
+
+    // 현재 장소 내 중복 체크 (ref 기반으로 한 프레임 다중 감지 시에도 정합성 유지)
     let isAlreadyScanned = false;
-    scannedSerialsRef.current.forEach(s => {
+    prevLocAudit.serials.forEach(s => {
       if (s.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() === cleanInput) {
         isAlreadyScanned = true;
       }
@@ -403,7 +483,7 @@ const InventoryAuditPage = () => {
     }
 
     // 신규 스캔 성공
-    const isExpected = expectedEquipments.some(eq => eq.serial.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() === cleanInput);
+    const isExpected = activeExpected.some(eq => eq.serial.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() === cleanInput);
     const displaySerial = foundEquipment ? foundEquipment.serial : trimmed;
     const nowTimeStr = new Date().toLocaleTimeString();
 
@@ -414,7 +494,7 @@ const InventoryAuditPage = () => {
       logMsg = `✅ [정상 일치] ${foundEquipment ? foundEquipment.name : displaySerial} (${displaySerial})`;
       logStatus = 'expected';
     } else if (foundEquipment) {
-      const reason = foundEquipment.location !== selectedLocation
+      const reason = foundEquipment.location !== activeLoc
         ? `타 위치 등록 (${foundEquipment.location})`
         : `상태 불일치 (${foundEquipment.status})`;
       logMsg = `⚠️ [위치 불일치/초과] ${foundEquipment.name} (${displaySerial}) - ${reason}`;
@@ -426,16 +506,23 @@ const InventoryAuditPage = () => {
 
     playSound(isExpected ? 'success' : 'warning');
 
-    const nextSet = new Set(scannedSerialsRef.current);
-    nextSet.add(displaySerial);
-    scannedSerialsRef.current = nextSet;
-    setScannedSerialsSet(nextSet);
+    const nextSerials = new Set(prevLocAudit.serials);
+    nextSerials.add(displaySerial);
+    const nextLocAudit = {
+      serials: nextSerials,
+      logs: [
+        { serial: displaySerial, cleanSerial: cleanInput, isExpected, logMsg, logStatus, time: nowTimeStr },
+        ...prevLocAudit.logs
+      ],
+      timeMap: { ...prevLocAudit.timeMap, [cleanInput]: nowTimeStr }
+    };
 
-    setScannedTimeMap(prev => ({ ...prev, [cleanInput]: nowTimeStr }));
-    setScannedLogs(prev => [
-      { serial: displaySerial, cleanSerial: cleanInput, isExpected, logMsg, logStatus, time: nowTimeStr },
-      ...prev
-    ]);
+    const nextByLocation = {
+      ...auditDataByLocationRef.current,
+      [activeLoc]: nextLocAudit
+    };
+    auditDataByLocationRef.current = nextByLocation;
+    setAuditDataByLocation(nextByLocation);
 
     if (isExpected) {
       setRecentMatchedSerials(prev => new Set([...prev, cleanInput]));
@@ -457,7 +544,7 @@ const InventoryAuditPage = () => {
       serial: displaySerial,
       name: foundEquipment ? foundEquipment.name : displaySerial
     };
-  }, [allEquipments, expectedEquipments, selectedLocation]);
+  }, [allEquipments]);
 
   // 📷 한 프레임에서 여러 바코드/QR 동시 스캔 콜백 + 화면 초록색 하이라이트
   const handleCameraMultiDecode = useCallback((detections) => {
@@ -637,7 +724,7 @@ const InventoryAuditPage = () => {
         <div className={styles.controlCard}>
           <div className={styles.controlRow}>
             <div className={styles.locationSelectGroup}>
-              <span className={styles.selectLabel}>📍 실사 장소 선택:</span>
+              <span className={styles.selectLabel}>📍 현재 실사 장소:</span>
               <select
                 className={styles.locationSelect}
                 value={selectedLocation}
@@ -645,20 +732,20 @@ const InventoryAuditPage = () => {
                   if (e.target.value === '__ADD_NEW__') {
                     handleAddCustomLocation();
                   } else {
-                    setSelectedLocation(e.target.value);
+                    handleSelectLocation(e.target.value);
                   }
                 }}
-                disabled={isAuditing}
               >
                 {availableLocations.map((loc, idx) => (
-                  <option key={idx} value={loc}>{loc}</option>
+                  <option key={idx} value={loc}>
+                    {idx + 1}. {loc}
+                  </option>
                 ))}
                 <option value="__ADD_NEW__">➕ 새 장소 직접 추가...</option>
               </select>
 
               <button
                 onClick={handleAddCustomLocation}
-                disabled={isAuditing}
                 style={{
                   backgroundColor: '#3b82f6',
                   color: '#ffffff',
@@ -711,6 +798,88 @@ const InventoryAuditPage = () => {
                   </button>
                 </>
               )}
+              {totalAuditStats.totalScanned > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (window.confirm('모든 장소의 스캔 기록을 초기화하시겠습니까?')) {
+                      handleResetAuditData(false);
+                    }
+                  }}
+                  style={{
+                    border: '1px solid #cbd5e1',
+                    background: '#f8fafc',
+                    color: '#475569',
+                    padding: '8px 12px',
+                    borderRadius: '8px',
+                    fontSize: '12.5px',
+                    fontWeight: '700',
+                    cursor: 'pointer'
+                  }}
+                >
+                  🧹 전체 초기화
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* 📍 장소 1 ~ N 빠른 전환 버튼 + 각 장소별 찍힌 개수 표시 */}
+          <div className={styles.locationSwitcherWrap}>
+            <div className={styles.locationSwitcherHeader}>
+              <div style={{ fontSize: '12.5px', fontWeight: '800', color: '#334155' }}>
+                🧭 장소 1 ~ {availableLocations.length} 선택 (전체 찍힘:{' '}
+                <span style={{ color: '#2563eb' }}>{totalAuditStats.totalScanned}개</span> · 확인{' '}
+                <span style={{ color: '#16a34a' }}>{totalAuditStats.totalMatched} / {totalAuditStats.totalExpected}대</span>)
+              </div>
+              <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                <button
+                  type="button"
+                  className={styles.locationNavBtn}
+                  disabled={currentLocationIdx <= 0}
+                  onClick={() => handleSelectLocation(availableLocations[currentLocationIdx - 1])}
+                >
+                  ◀ 이전 장소
+                </button>
+                <span style={{ fontSize: '12px', fontWeight: '800', color: '#1e293b' }}>
+                  {currentLocationIdx + 1} / {availableLocations.length}
+                </span>
+                <button
+                  type="button"
+                  className={styles.locationNavBtn}
+                  disabled={currentLocationIdx < 0 || currentLocationIdx >= availableLocations.length - 1}
+                  onClick={() => handleSelectLocation(availableLocations[currentLocationIdx + 1])}
+                >
+                  다음 장소 ▶
+                </button>
+              </div>
+            </div>
+
+            <div className={styles.locationButtonsGrid}>
+              {locationSummaryList.map((locInfo) => {
+                const isActive = locInfo.location === selectedLocation;
+                const btnClasses = [
+                  styles.locationNumBtn,
+                  isActive ? styles.locationNumBtnActive : '',
+                  locInfo.isComplete ? styles.locationNumBtnDone : ''
+                ].filter(Boolean).join(' ');
+
+                return (
+                  <button
+                    key={locInfo.location}
+                    type="button"
+                    onClick={() => handleSelectLocation(locInfo.location)}
+                    className={btnClasses}
+                    title={`${locInfo.index}. ${locInfo.location} - 총 ${locInfo.scannedCount}개 찍힘 (${locInfo.matchedCount}/${locInfo.expectedCount}대 확인)`}
+                  >
+                    <span className={styles.locationNumIndex}>{locInfo.index}</span>
+                    <span>{locInfo.location}</span>
+                    <span className={styles.locationCountBadge}>
+                      찍힘 {locInfo.scannedCount}개 ({locInfo.matchedCount}/{locInfo.expectedCount})
+                      {locInfo.isComplete ? ' ✓' : ''}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>
@@ -733,10 +902,10 @@ const InventoryAuditPage = () => {
             <div className={styles.scannerHeader}>
               <div className={styles.scannerTitle}>
                 <div className={styles.livePulse} />
-                <span>실시간 스캐너 입력 대기 중... [{selectedLocation}]</span>
+                <span>실시간 스캐너 입력 대기 중... [{currentLocationIdx + 1}. {selectedLocation}]</span>
               </div>
-              <span style={{ fontSize: '12px', color: '#38bdf8', fontWeight: 'bold' }}>
-                총 {scannedSerialsSet.size}대 스캔 완료
+              <span style={{ fontSize: '13px', color: '#38bdf8', fontWeight: '800' }}>
+                이 장소에서 총 {scannedSerialsSet.size}개 찍힘 (확인 {auditAnalysis.matchedList.length}/{expectedEquipments.length}대)
               </span>
             </div>
 
@@ -890,6 +1059,16 @@ const InventoryAuditPage = () => {
 
         {/* 진척도 및 현황 통계 카드 */}
         <div className={styles.statsGrid}>
+          <div className={styles.statCard} style={{ borderLeft: '5px solid #2563eb' }}>
+            <div className={styles.statLabel}>📷 현재 장소 총 찍힌 개수</div>
+            <div className={styles.statVal} style={{ color: '#2563eb' }}>
+              {scannedSerialsSet.size} <span style={{ fontSize: '14px', color: '#64748b' }}>개 찍힘</span>
+            </div>
+            <div style={{ fontSize: '12px', color: '#64748b', marginTop: '4px', fontWeight: '600' }}>
+              {currentLocationIdx + 1}. {selectedLocation}
+            </div>
+          </div>
+
           <div className={`${styles.statCard} ${styles.matchedCard}`}>
             <div className={styles.statLabel}>✅ 정상 일치 (Matched)</div>
             <div className={styles.statVal} style={{ color: '#16a34a' }}>
@@ -901,7 +1080,7 @@ const InventoryAuditPage = () => {
           </div>
 
           <div className={`${styles.statCard} ${styles.missingCard}`}>
-            <div className={styles.statLabel}>❌ 미발견 / 분실 의심 (Missing)</div>
+            <div className={styles.statLabel}>❌ 미확인 / 미발견 (Missing)</div>
             <div className={styles.statVal} style={{ color: '#dc2626' }}>
               {auditAnalysis.missingList.length} <span style={{ fontSize: '14px', color: '#64748b' }}>대</span>
             </div>

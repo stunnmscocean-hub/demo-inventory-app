@@ -490,3 +490,124 @@
   0% { background-color: #86efac; }
   100% { background-color: #f0fdf4; }
 }
+
+/* 📍 장소 1 ~ N 빠른 이동 버튼 바 */
+.locationSwitcherWrap {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px dashed #e2e8f0;
+}
+
+.locationSwitcherHeader {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.locationButtonsGrid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.locationNumBtn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1.5px solid #cbd5e1;
+  background: #f8fafc;
+  color: #334155;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.locationNumBtn:hover {
+  border-color: #60a5fa;
+  background: #eff6ff;
+}
+
+.locationNumBtnActive {
+  border-color: #2563eb;
+  background: #eff6ff;
+  color: #1e3a8a;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.18);
+}
+
+.locationNumBtnDone {
+  border-color: #22c55e;
+  background: #f0fdf4;
+  color: #166534;
+}
+
+.locationNumIndex {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  color: #1e293b;
+  font-size: 11.5px;
+  font-weight: 800;
+}
+
+.locationNumBtnActive .locationNumIndex {
+  background: #2563eb;
+  color: #ffffff;
+}
+
+.locationNumBtnDone .locationNumIndex {
+  background: #16a34a;
+  color: #ffffff;
+}
+
+.locationCountBadge {
+  font-size: 11.5px;
+  font-weight: 800;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  color: #475569;
+}
+
+.locationNumBtnActive .locationCountBadge {
+  border-color: #93c5fd;
+  color: #1d4ed8;
+}
+
+.locationNumBtnDone .locationCountBadge {
+  border-color: #86efac;
+  background: #dcfce7;
+  color: #15803d;
+}
+
+.locationNavBtn {
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #334155;
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.locationNavBtn:hover:not(:disabled) {
+  background: #f1f5f9;
+  border-color: #94a3b8;
+}
+
+.locationNavBtn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
