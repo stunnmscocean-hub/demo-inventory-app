@@ -1,6 +1,7 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { getEquipmentData, logInventoryAudit } from '../services/api';
+import useCameraCodeScanner, { extractSerialFromScannedCode } from '../hooks/useCameraCodeScanner';
 import styles from './InventoryAuditPage.module.css';
 
 // 🔊 Web Audio API 기반 효과음 생성기 (외부 파일 없이 즉시 작동)
@@ -61,11 +62,25 @@ const InventoryAuditPage = () => {
   // 실사 상태
   const [selectedLocation, setSelectedLocation] = useState('2층 창고');
   const [isAuditing, setIsAuditing] = useState(false);
+  const [isCameraActive, setIsCameraActive] = useState(false);
+  const [isCameraMirrored, setIsCameraMirrored] = useState(() => {
+    if (typeof navigator === 'undefined') return false;
+    return !/Mobi|Android|iPhone|iPad/i.test(navigator.userAgent || '');
+  });
+  const [cameraFlashBoxes, setCameraFlashBoxes] = useState([]); // [{ id, label, rect, videoWidth, videoHeight, expiresAt }]
+  const [recentMatchedSerials, setRecentMatchedSerials] = useState(new Set());
+  const [scannedTimeMap, setScannedTimeMap] = useState({}); // { [cleanSerial]: timeString }
   const [scanInputText, setScanInputText] = useState('');
   const [scannedSerialsSet, setScannedSerialsSet] = useState(new Set());
   const [scannedLogs, setScannedLogs] = useState([]); // { serial, rawSerial, timestamp }
-  const [activeTab, setActiveTab] = useState('matched'); // 'matched' | 'missing' | 'unexpected'
+  const [activeTab, setActiveTab] = useState('checklist'); // 'checklist' | 'unexpected'
   const [isSaving, setIsSaving] = useState(false);
+  const cameraContainerRef = useRef(null);
+  const scannedSerialsRef = useRef(scannedSerialsSet);
+
+  useEffect(() => {
+    scannedSerialsRef.current = scannedSerialsSet;
+  }, [scannedSerialsSet]);
 
   // 장비 데이터 수신
   useEffect(() => {
@@ -271,7 +286,7 @@ const InventoryAuditPage = () => {
       Array.from(scannedSerialsSet).map(s => s.replace(/[^a-zA-Z0-9]/g, '').toLowerCase())
     );
 
-    // 1. Expected 장비 중 스캔 여부 판단
+    // 1. Expected 장비 중 스캔 여부 판단 (확인 완료는 최근 스캔 순으로 정렬)
     expectedEquipments.forEach(eq => {
       const cleanS = eq.serial.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
       if (scannedCleanSet.has(cleanS)) {
@@ -279,6 +294,17 @@ const InventoryAuditPage = () => {
       } else {
         missingList.push(eq);
       }
+    });
+
+    matchedList.sort((a, b) => {
+      const cleanA = a.serial.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+      const cleanB = b.serial.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+      const idxA = scannedLogs.findIndex(l => l.cleanSerial === cleanA);
+      const idxB = scannedLogs.findIndex(l => l.cleanSerial === cleanB);
+      if (idxA === -1 && idxB === -1) return 0;
+      if (idxA === -1) return 1;
+      if (idxB === -1) return -1;
+      return idxA - idxB;
     });
 
     // 2. 스캔된 장비 중 Expected에 없었던 장비 판단 (위치 불일치 / 초과 장비)
@@ -306,75 +332,202 @@ const InventoryAuditPage = () => {
     });
 
     return { matchedList, missingList, unexpectedList };
-  }, [expectedEquipments, scannedSerialsSet, allEquipments, selectedLocation]);
+  }, [expectedEquipments, scannedSerialsSet, scannedLogs, allEquipments, selectedLocation]);
 
-  // 실사 시작
-  const handleStartAudit = () => {
+  // 만료된 초록색 카메라 스캔 하이라이트 박스 정리
+  useEffect(() => {
+    if (cameraFlashBoxes.length === 0) return;
+    const timer = setInterval(() => {
+      const now = Date.now();
+      setCameraFlashBoxes(prev => prev.filter(b => b.expiresAt > now));
+    }, 200);
+    return () => clearInterval(timer);
+  }, [cameraFlashBoxes.length]);
+
+  // 실사 시작 (일반 또는 카메라 멀티 스캔 동시 시작)
+  const handleStartAudit = (openCamera = false) => {
+    const emptySet = new Set();
+    scannedSerialsRef.current = emptySet;
     setIsAuditing(true);
-    setScannedSerialsSet(new Set());
+    setIsCameraActive(Boolean(openCamera));
+    setScannedSerialsSet(emptySet);
     setScannedLogs([]);
+    setScannedTimeMap({});
+    setCameraFlashBoxes([]);
+    setRecentMatchedSerials(new Set());
     setScanInputText('');
-    setTimeout(() => {
-      if (inputRef.current) inputRef.current.focus();
-    }, 100);
+    setActiveTab('checklist');
+    if (!openCamera) {
+      setTimeout(() => {
+        if (inputRef.current) inputRef.current.focus();
+      }, 100);
+    }
   };
 
   // 실사 종료
   const handleStopAudit = () => {
+    setIsCameraActive(false);
     setIsAuditing(false);
+    setCameraFlashBoxes([]);
   };
 
-  // 스캔 시리얼 처리
-  const processScannedSerial = (inputSerial) => {
-    const trimmed = (inputSerial || '').trim();
-    if (!trimmed) return;
+  // 스캔 시리얼 처리 (URL QR 코드 & 일반 바코드 모두 호환, 배치 다중 스캔 안전)
+  const processScannedSerial = useCallback((inputSerial, { silentDuplicate = false } = {}) => {
+    const extracted = extractSerialFromScannedCode(inputSerial);
+    const trimmed = (extracted || '').trim();
+    if (!trimmed) return null;
 
     const cleanInput = trimmed.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+    if (!cleanInput) return null;
 
-    // 중복 체크
+    // 중복 체크 (ref 기반으로 한 프레임 다중 감지 시에도 정합성 유지)
     let isAlreadyScanned = false;
-    scannedSerialsSet.forEach(s => {
+    scannedSerialsRef.current.forEach(s => {
       if (s.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() === cleanInput) {
         isAlreadyScanned = true;
       }
     });
 
+    const foundEquipment = allEquipments.find(eq => eq.serial.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() === cleanInput);
+
     if (isAlreadyScanned) {
-      playSound('duplicate');
-      setScanInputText('');
-      return;
+      if (!silentDuplicate) {
+        playSound('duplicate');
+        setScanInputText('');
+      }
+      return {
+        status: 'duplicate',
+        serial: foundEquipment ? foundEquipment.serial : trimmed,
+        name: foundEquipment ? foundEquipment.name : trimmed
+      };
     }
 
     // 신규 스캔 성공
     const isExpected = expectedEquipments.some(eq => eq.serial.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() === cleanInput);
-    const foundEquipment = allEquipments.find(eq => eq.serial.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() === cleanInput);
+    const displaySerial = foundEquipment ? foundEquipment.serial : trimmed;
+    const nowTimeStr = new Date().toLocaleTimeString();
 
     let logMsg = '';
     let logStatus = 'expected';
 
     if (isExpected) {
-      logMsg = `✅ [정상 일치] ${foundEquipment ? foundEquipment.name : trimmed} (${trimmed})`;
+      logMsg = `✅ [정상 일치] ${foundEquipment ? foundEquipment.name : displaySerial} (${displaySerial})`;
       logStatus = 'expected';
     } else if (foundEquipment) {
-      const reason = foundEquipment.location !== selectedLocation 
-        ? `타 위치 등록 (${foundEquipment.location})` 
+      const reason = foundEquipment.location !== selectedLocation
+        ? `타 위치 등록 (${foundEquipment.location})`
         : `상태 불일치 (${foundEquipment.status})`;
-      logMsg = `⚠️ [위치 불일치/초과] ${foundEquipment.name} (${trimmed}) - ${reason}`;
+      logMsg = `⚠️ [위치 불일치/초과] ${foundEquipment.name} (${displaySerial}) - ${reason}`;
       logStatus = 'unexpected';
     } else {
-      logMsg = `⚠️ [미등록 장비 스캔됨] S/N: ${trimmed} (구글 시트 미등록)`;
+      logMsg = `⚠️ [미등록 장비 스캔됨] S/N: ${displaySerial} (구글 시트 미등록)`;
       logStatus = 'unexpected';
     }
 
     playSound(isExpected ? 'success' : 'warning');
 
-    setScannedSerialsSet(prev => new Set([...prev, trimmed]));
+    const nextSet = new Set(scannedSerialsRef.current);
+    nextSet.add(displaySerial);
+    scannedSerialsRef.current = nextSet;
+    setScannedSerialsSet(nextSet);
+
+    setScannedTimeMap(prev => ({ ...prev, [cleanInput]: nowTimeStr }));
     setScannedLogs(prev => [
-      { serial: trimmed, isExpected, logMsg, logStatus, time: new Date().toLocaleTimeString() },
+      { serial: displaySerial, cleanSerial: cleanInput, isExpected, logMsg, logStatus, time: nowTimeStr },
       ...prev
     ]);
 
-    setScanInputText('');
+    if (isExpected) {
+      setRecentMatchedSerials(prev => new Set([...prev, cleanInput]));
+      setTimeout(() => {
+        setRecentMatchedSerials(prev => {
+          const updated = new Set(prev);
+          updated.delete(cleanInput);
+          return updated;
+        });
+      }, 1800);
+    }
+
+    if (!silentDuplicate) {
+      setScanInputText('');
+    }
+
+    return {
+      status: isExpected ? 'matched' : 'unexpected',
+      serial: displaySerial,
+      name: foundEquipment ? foundEquipment.name : displaySerial
+    };
+  }, [allEquipments, expectedEquipments, selectedLocation]);
+
+  // 📷 한 프레임에서 여러 바코드/QR 동시 스캔 콜백 + 화면 초록색 하이라이트
+  const handleCameraMultiDecode = useCallback((detections) => {
+    if (!detections || detections.length === 0) return;
+
+    const now = Date.now();
+    const newFlashes = [];
+
+    detections.forEach((det, idx) => {
+      const res = processScannedSerial(det.rawText, { silentDuplicate: true });
+      if (!res) return;
+
+      newFlashes.push({
+        id: `${now}_${idx}_${res.serial}`,
+        label: res.status === 'duplicate' ? `✓ ${res.serial} (완료)` : `✓ ${res.serial}`,
+        status: res.status,
+        rect: det.rect,
+        videoWidth: det.videoWidth,
+        videoHeight: det.videoHeight,
+        expiresAt: now + 1400
+      });
+    });
+
+    if (newFlashes.length > 0) {
+      setCameraFlashBoxes(prev => [
+        ...prev.filter(b => b.expiresAt > now).slice(-12),
+        ...newFlashes
+      ]);
+    }
+  }, [processScannedSerial]);
+
+  const {
+    videoRef: auditVideoRef,
+    canvasRef: auditCanvasRef,
+    barcodeCanvasRef: auditBarcodeCanvasRef,
+    cameraReady: auditCameraReady,
+    cameraError: auditCameraError
+  } = useCameraCodeScanner({
+    isOpen: isAuditing && isCameraActive,
+    multiScan: true,
+    onMultiDecode: handleCameraMultiDecode,
+    cooldownMs: 2200
+  });
+
+  // 비디오 좌표를 실제 화면 오버레이 픽셀 좌표로 변환
+  const computeOverlayBoxStyle = (box) => {
+    const container = cameraContainerRef.current;
+    if (!container || !box.rect || !box.videoWidth || !box.videoHeight) return null;
+    const cW = container.clientWidth;
+    const cH = container.clientHeight;
+    if (!cW || !cH) return null;
+
+    const scale = Math.max(cW / box.videoWidth, cH / box.videoHeight);
+    const renderedW = box.videoWidth * scale;
+    const renderedH = box.videoHeight * scale;
+    const offsetX = (cW - renderedW) / 2;
+    const offsetY = (cH - renderedH) / 2;
+
+    const dispX = box.rect.x * scale + offsetX;
+    const dispY = box.rect.y * scale + offsetY;
+    const dispW = Math.max(46, box.rect.width * scale);
+    const dispH = Math.max(30, box.rect.height * scale);
+    const left = isCameraMirrored ? (cW - dispX - dispW) : dispX;
+
+    return {
+      left: `${Math.max(4, Math.min(cW - dispW - 4, left))}px`,
+      top: `${Math.max(26, Math.min(cH - dispH - 4, dispY))}px`,
+      width: `${Math.min(cW - 8, dispW)}px`,
+      height: `${Math.min(cH - 30, dispH)}px`
+    };
   };
 
   // 키보드 엔터 입력 처리
@@ -525,15 +678,38 @@ const InventoryAuditPage = () => {
               </button>
             </div>
 
-            <div>
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
               {!isAuditing ? (
-                <button className={styles.startAuditBtn} onClick={handleStartAudit}>
-                  🚀 재고 실사 시작 (스캐너 가동)
-                </button>
+                <>
+                  <button
+                    className={styles.startAuditBtn}
+                    onClick={() => handleStartAudit(true)}
+                    style={{ background: 'linear-gradient(135deg, #0f766e 0%, #0d9488 100%)', boxShadow: '0 4px 12px rgba(15, 118, 110, 0.3)' }}
+                  >
+                    📷 카메라 멀티 실사 시작
+                  </button>
+                  <button className={styles.startAuditBtn} onClick={() => handleStartAudit(false)}>
+                    🚀 바코드 스캐너로 시작
+                  </button>
+                </>
               ) : (
-                <button className={styles.stopAuditBtn} onClick={handleStopAudit}>
-                  ⏹️ 실사 완료 및 분석 종료
-                </button>
+                <>
+                  <button
+                    className={styles.startAuditBtn}
+                    onClick={() => setIsCameraActive(prev => !prev)}
+                    style={{
+                      background: isCameraActive
+                        ? 'linear-gradient(135deg, #334155 0%, #1e293b 100%)'
+                        : 'linear-gradient(135deg, #0f766e 0%, #0d9488 100%)',
+                      boxShadow: '0 4px 12px rgba(15, 23, 42, 0.2)'
+                    }}
+                  >
+                    {isCameraActive ? '📷 카메라 끄기' : '📷 멀티 바코드 카메라 켜기'}
+                  </button>
+                  <button className={styles.stopAuditBtn} onClick={handleStopAudit}>
+                    ⏹️ 실사 완료 및 분석 종료
+                  </button>
+                </>
               )}
             </div>
           </div>
@@ -580,8 +756,109 @@ const InventoryAuditPage = () => {
               </button>
             </div>
             <p className={styles.scannerTip}>
-              💡 무선 바코드 스캐너를 쥐고 장비 QR 라벨을 틱-틱 연속으로 찍으시면 자동으로 카운트됩니다. (엔터 자동 감지)
+              💡 무선 바코드 스캐너 또는 상단 <strong>[📷 멀티 바코드 카메라]</strong>로 여러 바코드/QR을 한 번에 비추면 동시에 스캔되어 아래 목록이 실시간 정리됩니다.
             </p>
+
+            {/* 📷 한 화면 멀티 바코드/QR 동시 스캔 카메라 뷰포트 */}
+            {isCameraActive && (
+              <div className={styles.cameraSection}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
+                  <span style={{ fontSize: '13px', fontWeight: '700', color: '#86efac' }}>
+                    📷 멀티 바코드 카메라 가동 중 (한 화면에 여러 바코드/QR 동시 인식 가능)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setIsCameraMirrored(prev => !prev)}
+                    style={{
+                      border: '1px solid #475569',
+                      background: isCameraMirrored ? '#0f766e' : '#1e293b',
+                      color: '#ffffff',
+                      fontSize: '12px',
+                      fontWeight: '700',
+                      padding: '5px 10px',
+                      borderRadius: '6px',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    🪞 {isCameraMirrored ? '좌우반전 ON' : '좌우반전 OFF'}
+                  </button>
+                </div>
+
+                <div ref={cameraContainerRef} className={styles.cameraViewport}>
+                  <video
+                    ref={auditVideoRef}
+                    playsInline
+                    muted
+                    autoPlay
+                    style={{
+                      width: '100%',
+                      height: '100%',
+                      objectFit: 'cover',
+                      transform: isCameraMirrored ? 'scaleX(-1)' : 'none',
+                      display: auditCameraError ? 'none' : 'block'
+                    }}
+                  />
+                  <canvas ref={auditCanvasRef} style={{ display: 'none' }} />
+                  <canvas ref={auditBarcodeCanvasRef} style={{ display: 'none' }} />
+
+                  {!auditCameraReady && !auditCameraError && (
+                    <div style={{ position: 'absolute', color: '#e2e8f0', fontSize: '13px', fontWeight: '700' }}>
+                      📷 멀티 바코드 카메라를 준비 중입니다...
+                    </div>
+                  )}
+
+                  {auditCameraError && (
+                    <div style={{ padding: '20px', color: '#fecaca', fontSize: '13px', textAlign: 'center', lineHeight: '1.5' }}>
+                      ⚠️ {auditCameraError}
+                    </div>
+                  )}
+
+                  {/* 스캔된 바코드 위치에 초록색 박스 잠깐 표시 */}
+                  {cameraFlashBoxes.map((box) => {
+                    const boxStyle = computeOverlayBoxStyle(box);
+                    if (!boxStyle) return null;
+                    return (
+                      <div key={box.id} className={styles.cameraOverlayBox} style={boxStyle}>
+                        <span className={styles.cameraOverlayTag}>{box.label}</span>
+                      </div>
+                    );
+                  })}
+
+                  {/* 하단 초록색 인식 배지 피드 */}
+                  {cameraFlashBoxes.length > 0 && (
+                    <div style={{
+                      position: 'absolute',
+                      bottom: '10px',
+                      left: '10px',
+                      right: '10px',
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      gap: '6px',
+                      zIndex: 7,
+                      pointerEvents: 'none'
+                    }}>
+                      {cameraFlashBoxes.map((box) => (
+                        <span
+                          key={`chip_${box.id}`}
+                          style={{
+                            background: 'rgba(22, 163, 74, 0.94)',
+                            color: '#ffffff',
+                            padding: '4px 10px',
+                            borderRadius: '999px',
+                            fontSize: '12px',
+                            fontWeight: '800',
+                            boxShadow: '0 2px 8px rgba(0, 0, 0, 0.35)',
+                            border: '1px solid #86efac'
+                          }}
+                        >
+                          {box.label}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
 
             {/* ⚡ 실시간 스캔 피드 (초과/타위치 장비 즉시 하이라이트) */}
             {scannedLogs.length > 0 && (
@@ -638,22 +915,15 @@ const InventoryAuditPage = () => {
           </div>
         </div>
 
-        {/* 실사 대조 리포트 탭 테이블 */}
+        {/* 실사 대조 리포트 탭 테이블 (미확인 상단 / 구분선 / 확인완료 하단) */}
         <div className={styles.reportCard}>
           <div className={styles.tabHeader}>
             <button
-              className={`${styles.tabBtn} ${activeTab === 'matched' ? styles.activeTabMatched : ''}`}
-              onClick={() => setActiveTab('matched')}
+              className={`${styles.tabBtn} ${activeTab === 'checklist' ? styles.activeTabMatched : ''}`}
+              onClick={() => setActiveTab('checklist')}
             >
-              <span>✅ 정상 일치</span>
-              <span className={`${styles.badge} ${styles.badgeMatched}`}>{auditAnalysis.matchedList.length}</span>
-            </button>
-            <button
-              className={`${styles.tabBtn} ${activeTab === 'missing' ? styles.activeTabMissing : ''}`}
-              onClick={() => setActiveTab('missing')}
-            >
-              <span>❌ 미발견 (분실 의심)</span>
-              <span className={`${styles.badge} ${styles.badgeMissing}`}>{auditAnalysis.missingList.length}</span>
+              <span>📋 창고 실사 목록 (미확인 {auditAnalysis.missingList.length} ↑ · 확인완료 {auditAnalysis.matchedList.length} ↓)</span>
+              <span className={`${styles.badge} ${styles.badgeMatched}`}>{auditAnalysis.matchedList.length} / {expectedEquipments.length}</span>
             </button>
             <button
               className={`${styles.tabBtn} ${activeTab === 'unexpected' ? styles.activeTabUnexpected : ''}`}
@@ -665,59 +935,112 @@ const InventoryAuditPage = () => {
           </div>
 
           <div className={styles.tableContainer}>
-            {activeTab === 'matched' && (
+            {activeTab === 'checklist' && (
               <table className={styles.auditTable}>
                 <thead>
                   <tr>
-                    <th>상태</th>
+                    <th>실사 상태</th>
                     <th>장비명</th>
                     <th>시리얼 넘버</th>
                     <th>보관 위치</th>
-                    <th>현황</th>
+                    <th>시트 현황 / 처리</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {auditAnalysis.matchedList.length === 0 ? (
-                    <tr><td colSpan="5" className={styles.emptyMsg}>스캔하여 일치된 장비가 없습니다.</td></tr>
+                  {expectedEquipments.length === 0 ? (
+                    <tr><td colSpan="5" className={styles.emptyMsg}>선택한 위치({selectedLocation})에 보관 예정으로 등록된 장비가 없습니다.</td></tr>
                   ) : (
-                    auditAnalysis.matchedList.map((item, idx) => (
-                      <tr key={idx}>
-                        <td><span className={`${styles.badge} ${styles.badgeMatched}`}>✅ 정상</span></td>
-                        <td style={{ fontWeight: '700' }}>{item.name}</td>
-                        <td style={{ fontFamily: 'monospace' }}>{item.serial}</td>
-                        <td>{item.location}</td>
-                        <td>{item.status}</td>
+                    <>
+                      {/* 1️⃣ 상단: 아직 스캔되지 않은 장비 목록 */}
+                      <tr className={styles.sectionHeaderRowPending}>
+                        <td colSpan="5">
+                          ⏳ 미확인 장비 — 아직 스캔되지 않음 ({auditAnalysis.missingList.length}대)
+                        </td>
                       </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            )}
 
-            {activeTab === 'missing' && (
-              <table className={styles.auditTable}>
-                <thead>
-                  <tr>
-                    <th>상태</th>
-                    <th>장비명</th>
-                    <th>시리얼 넘버</th>
-                    <th>등록 위치</th>
-                    <th>비고</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {auditAnalysis.missingList.length === 0 ? (
-                    <tr><td colSpan="5" className={styles.emptyMsg}>🎉 모든 장비가 실사에서 정상 발견되었습니다!</td></tr>
-                  ) : (
-                    auditAnalysis.missingList.map((item, idx) => (
-                      <tr key={idx}>
-                        <td><span className={`${styles.badge} ${styles.badgeMissing}`}>❌ 미발견</span></td>
-                        <td style={{ fontWeight: '700', color: '#dc2626' }}>{item.name}</td>
-                        <td style={{ fontFamily: 'monospace' }}>{item.serial}</td>
-                        <td>{item.location}</td>
-                        <td style={{ color: '#ef4444', fontWeight: '600' }}>실사 현장에서 발견되지 않음 (확인 필요)</td>
+                      {auditAnalysis.missingList.length === 0 ? (
+                        <tr>
+                          <td colSpan="5" style={{ textAlign: 'center', padding: '18px', color: '#16a34a', fontWeight: '700', background: '#f8fafc' }}>
+                            🎉 [{selectedLocation}]의 모든 장비({expectedEquipments.length}대)가 스캔 확인되었습니다!
+                          </td>
+                        </tr>
+                      ) : (
+                        auditAnalysis.missingList.map((item) => (
+                          <tr key={`pending_${item.serial}`}>
+                            <td>
+                              <span className={`${styles.badge} ${styles.badgeMissing}`}>
+                                {isAuditing ? '⏳ 미스캔' : (scannedSerialsSet.size > 0 ? '❌ 미발견' : '⏳ 대기중')}
+                              </span>
+                            </td>
+                            <td style={{ fontWeight: '700', color: '#0f172a' }}>{item.name}</td>
+                            <td style={{ fontFamily: 'monospace', fontWeight: '600' }}>{item.serial}</td>
+                            <td>{item.location}</td>
+                            <td>
+                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                                <span>{item.status || '-'}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (!isAuditing) setIsAuditing(true);
+                                    processScannedSerial(item.serial);
+                                  }}
+                                  style={{
+                                    border: '1px solid #cbd5e1',
+                                    background: '#ffffff',
+                                    color: '#334155',
+                                    borderRadius: '6px',
+                                    padding: '3px 8px',
+                                    fontSize: '11px',
+                                    fontWeight: '700',
+                                    cursor: 'pointer'
+                                  }}
+                                  title="바코드 훼손 시 수동으로 확인 처리"
+                                >
+                                  ✓ 수동 확인
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        ))
+                      )}
+
+                      {/* ➖ 구분선 */}
+                      <tr className={styles.sectionDividerRow}>
+                        <td colSpan="5">
+                          ⬇️ 스캔 확인 완료 ({auditAnalysis.matchedList.length} / {expectedEquipments.length}대) ⬇️
+                        </td>
                       </tr>
-                    ))
+
+                      {/* 2️⃣ 하단: 스캔 확인되어 구분선 아래로 이동한 장비 목록 */}
+                      {auditAnalysis.matchedList.length === 0 ? (
+                        <tr>
+                          <td colSpan="5" style={{ textAlign: 'center', padding: '24px', color: '#94a3b8', fontSize: '13px' }}>
+                            아직 스캔된 장비가 없습니다. 위 목록의 장비 바코드/QR을 스캔하면 즉시 이 구분선 아래로 이동합니다.
+                          </td>
+                        </tr>
+                      ) : (
+                        auditAnalysis.matchedList.map((item) => {
+                          const cleanS = item.serial.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+                          const isJustConfirmed = recentMatchedSerials.has(cleanS);
+                          const confirmedTime = scannedTimeMap[cleanS];
+
+                          return (
+                            <tr
+                              key={`matched_${item.serial}`}
+                              className={`${styles.confirmedRow} ${isJustConfirmed ? styles.justConfirmedRow : ''}`}
+                            >
+                              <td><span className={`${styles.badge} ${styles.badgeMatched}`}>✅ 확인 완료</span></td>
+                              <td style={{ fontWeight: '700', color: '#166534' }}>{item.name}</td>
+                              <td style={{ fontFamily: 'monospace', fontWeight: '600', color: '#15803d' }}>{item.serial}</td>
+                              <td>{item.location}</td>
+                              <td style={{ color: '#15803d', fontWeight: '600' }}>
+                                {item.status || '-'}{confirmedTime ? ` · 스캔 ${confirmedTime}` : ''}
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </>
                   )}
                 </tbody>
               </table>

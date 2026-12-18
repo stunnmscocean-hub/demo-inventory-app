@@ -399,3 +399,94 @@
   color: #94a3b8;
   font-size: 14px;
 }
+
+/* 📷 멀티 바코드 카메라 뷰포트 */
+.cameraSection {
+  margin-top: 16px;
+  border-top: 1px solid #334155;
+  padding-top: 16px;
+}
+
+.cameraViewport {
+  position: relative;
+  width: 100%;
+  height: 320px;
+  background: #020617;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 2px solid #38bdf8;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.cameraOverlayBox {
+  position: absolute;
+  border: 3px solid #22c55e;
+  background: rgba(34, 197, 94, 0.24);
+  box-shadow: 0 0 16px rgba(34, 197, 94, 0.8), inset 0 0 8px rgba(34, 197, 94, 0.35);
+  border-radius: 8px;
+  pointer-events: none;
+  z-index: 6;
+  animation: greenScanFlash 1.4s ease-out forwards;
+}
+
+.cameraOverlayTag {
+  position: absolute;
+  top: -24px;
+  left: 0;
+  background: #16a34a;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 800;
+  padding: 2px 7px;
+  border-radius: 5px;
+  white-space: nowrap;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+}
+
+@keyframes greenScanFlash {
+  0% { opacity: 1; transform: scale(1.03); }
+  20% { opacity: 1; transform: scale(1); }
+  80% { opacity: 0.92; }
+  100% { opacity: 0; }
+}
+
+/* 📋 미확인(상단) / 구분선 / 확인완료(하단) 통합 테이블 스타일 */
+.sectionHeaderRowPending td {
+  background: #fffbeb !important;
+  color: #92400e !important;
+  font-weight: 800;
+  font-size: 12.5px;
+  padding: 10px 16px !important;
+  border-bottom: 1px solid #fde68a !important;
+}
+
+.sectionDividerRow td {
+  background: linear-gradient(90deg, #dcfce7 0%, #f0fdf4 50%, #dcfce7 100%) !important;
+  color: #166534 !important;
+  font-weight: 800;
+  font-size: 13px;
+  text-align: center;
+  padding: 11px 16px !important;
+  border-top: 3px dashed #22c55e !important;
+  border-bottom: 2px solid #86efac !important;
+}
+
+.confirmedRow {
+  background-color: #f0fdf4;
+  transition: background-color 0.4s ease;
+}
+
+.confirmedRow:hover {
+  background-color: #dcfce7 !important;
+}
+
+.justConfirmedRow {
+  animation: rowFlashGreen 1.8s ease-out;
+}
+
+@keyframes rowFlashGreen {
+  0% { background-color: #86efac; }
+  100% { background-color: #f0fdf4; }
+}

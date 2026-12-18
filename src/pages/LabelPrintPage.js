@@ -1,6 +1,7 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { getEquipmentData } from '../services/api';
 import { getForceCacheData, setCacheData, CACHE_KEYS } from '../utils/dataCache';
+import useCameraCodeScanner, { playScannerBeep, extractSerialFromScannedCode } from '../hooks/useCameraCodeScanner';
 import BarcodeSvg from '../components/BarcodeSvg';
 import styles from './LabelPrintPage.module.css';
 
@@ -12,6 +13,13 @@ const LabelPrintPage = () => {
 
   // 다중 시리얼 넘버 텍스트 입력 상태
   const [serialInputText, setSerialInputText] = useState('');
+
+  // 개별 장비 검색 (시리얼 넘버 일부 / 제품명 일부) 및 카메라 바코드 리더 상태
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedSearchSerial, setSelectedSearchSerial] = useState(null);
+  const [isSearchCameraOpen, setIsSearchCameraOpen] = useState(false);
+  const [isSearchCameraMirrored, setIsSearchCameraMirrored] = useState(true);
+  const [lastCameraScanText, setLastCameraScanText] = useState('');
 
   // 사용자가 수정한 장비명 맵: { [serial]: customName }
   const [customNameMap, setCustomNameMap] = useState({});
@@ -155,6 +163,91 @@ const LabelPrintPage = () => {
     });
   }, [serialInputText, equipmentLookupMap, customNameMap]);
 
+  // 시리얼 넘버 / 제품명 부분 일치 검색 결과
+  const searchResults = useMemo(() => {
+    const trimmed = searchQuery.trim().toLowerCase();
+    if (!trimmed) return [];
+
+    const tokens = trimmed.split(/\s+/).filter(Boolean);
+    const matches = allEquipments.filter(eq => {
+      const nameLower = (eq.name || '').toLowerCase();
+      const serialLower = (eq.serial || '').toLowerCase();
+      const cleanSerial = serialLower.replace(/[^a-z0-9]/g, '');
+
+      return tokens.every(token => {
+        const cleanToken = token.replace(/[^a-z0-9]/g, '');
+        return (
+          nameLower.includes(token) ||
+          serialLower.includes(token) ||
+          (cleanToken && cleanSerial.includes(cleanToken))
+        );
+      });
+    });
+
+    const cleanQuery = trimmed.replace(/[^a-z0-9]/g, '');
+    matches.sort((a, b) => {
+      const aSerial = a.serial.toLowerCase();
+      const bSerial = b.serial.toLowerCase();
+      const aExact = aSerial.replace(/[^a-z0-9]/g, '') === cleanQuery ? 0 : 1;
+      const bExact = bSerial.replace(/[^a-z0-9]/g, '') === cleanQuery ? 0 : 1;
+      if (aExact !== bExact) return aExact - bExact;
+
+      const aStarts = (aSerial.startsWith(trimmed) || a.name.toLowerCase().startsWith(trimmed)) ? 0 : 1;
+      const bStarts = (bSerial.startsWith(trimmed) || b.name.toLowerCase().startsWith(trimmed)) ? 0 : 1;
+      if (aStarts !== bStarts) return aStarts - bStarts;
+
+      return a.name.localeCompare(b.name, 'ko') || aSerial.localeCompare(bSerial);
+    });
+
+    return matches;
+  }, [searchQuery, allEquipments]);
+
+  const selectedSearchItem = useMemo(() => {
+    if (!selectedSearchSerial) return null;
+    return searchResults.find(eq => eq.serial === selectedSearchSerial)
+      || allEquipments.find(eq => eq.serial === selectedSearchSerial)
+      || null;
+  }, [selectedSearchSerial, searchResults, allEquipments]);
+
+  // 📷 카메라 바코드/QR 스캔 시 검색창에 시리얼 넘버 자동 입력
+  const handleSearchCameraDecode = useCallback((rawText) => {
+    const extractedSerial = extractSerialFromScannedCode(rawText);
+    if (!extractedSerial) return;
+
+    const cleanScanned = extractedSerial.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+    const matched = equipmentLookupMap.get(cleanScanned);
+
+    setSearchQuery(matched ? matched.serial : extractedSerial);
+    setSelectedSearchSerial(matched ? matched.serial : null);
+    setLastCameraScanText(matched ? `${matched.serial} (${matched.name})` : extractedSerial);
+    playScannerBeep(true);
+  }, [equipmentLookupMap]);
+
+  const {
+    videoRef: searchVideoRef,
+    canvasRef: searchCanvasRef,
+    barcodeCanvasRef: searchBarcodeCanvasRef,
+    cameraReady: searchCameraReady,
+    cameraError: searchCameraError
+  } = useCameraCodeScanner({
+    isOpen: isSearchCameraOpen,
+    onDecode: handleSearchCameraDecode,
+    cooldownMs: 1800
+  });
+
+  // 미등록 시리얼을 아래 다중 입력창으로 바로 넘기기
+  const handleAppendSearchToTextarea = (serialText) => {
+    const trimmed = (serialText || '').trim();
+    if (!trimmed) return;
+    setSerialInputText(prev => {
+      const existingLines = prev.split('\n').map(l => l.trim()).filter(Boolean);
+      if (existingLines.some(l => l.toLowerCase() === trimmed.toLowerCase())) {
+        return prev;
+      }
+      return prev.trim() ? `${prev.trim()}\n${trimmed}` : trimmed;
+    });
+  };
+
   // 제품명 직접 수정
   const handleNameChange = (serial, newName) => {
     setCustomNameMap(prev => ({ ...prev, [serial]: newName }));
@@ -165,9 +258,7 @@ const LabelPrintPage = () => {
     setPrintQueue(prev => {
       const existingIdx = prev.findIndex(q => q.serial === item.serial && q.type === type);
       if (existingIdx >= 0) {
-        const copy = [...prev];
-        copy[existingIdx].qty += 1;
-        return copy;
+        return prev.map((q, idx) => (idx === existingIdx ? { ...q, qty: q.qty + 1 } : q));
       }
       return [...prev, { ...item, type, qty: 1 }];
     });
@@ -433,13 +524,14 @@ const LabelPrintPage = () => {
             box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.04);
           }
           .label-card {
+            position: relative;
             width: 88.9mm;
             height: 52mm;
             border: 1px solid #cbd5e1;
             border-radius: 6px;
             background: #ffffff;
             box-sizing: border-box;
-            transition: box-shadow 0.15s ease;
+            transition: box-shadow 0.15s ease, border-color 0.15s ease;
           }
           .label-card.label-qr-card {
             padding: 1.0mm 1.5mm;
@@ -450,15 +542,58 @@ const LabelPrintPage = () => {
           .label-card:hover {
             box-shadow: 0 4px 10px rgba(0, 0, 0, 0.06);
           }
+          .label-card.clickable-slot {
+            cursor: pointer;
+          }
+          .label-card.clickable-slot:hover {
+            border-color: #2563eb;
+            box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.22);
+          }
           .label-card.blank-slot {
             background: #f8fafc;
             border: 1px dashed #cbd5e1;
             display: flex;
+            flex-direction: column;
             align-items: center;
             justify-content: center;
+            gap: 4px;
             color: #94a3b8;
             font-size: 12px;
             font-weight: 600;
+            text-align: center;
+            padding: 8px;
+          }
+          .label-card.blank-slot.blank-skipped {
+            background: #f1f5f9;
+            border-color: #94a3b8;
+            color: #64748b;
+          }
+          .label-card.blank-slot.blank-start {
+            background: #eff6ff;
+            border: 2px solid #2563eb;
+            color: #1d4ed8;
+          }
+          .slot-order-pill {
+            position: absolute;
+            top: 4px;
+            right: 4px;
+            z-index: 5;
+            font-size: 10px;
+            font-weight: 700;
+            padding: 2px 6px;
+            border-radius: 999px;
+            background: rgba(15, 23, 42, 0.72);
+            color: #ffffff;
+            opacity: 0;
+            transition: opacity 0.12s ease, background 0.12s ease;
+            pointer-events: none;
+          }
+          .label-card.clickable-slot:hover .slot-order-pill {
+            opacity: 1;
+          }
+          .slot-order-pill.active {
+            opacity: 1;
+            background: #2563eb;
           }
 
           /* 네모닉 80x80mm 화면 스타일: 1칼럼 1줄씩 */
@@ -656,6 +791,268 @@ const LabelPrintPage = () => {
       <div className={styles.splitLayout}>
         {/* 좌측 패널: 시리얼 넘버 다중 입력 & 제품 스택 */}
         <aside className={`no-print ${styles.leftSidebar}`}>
+          {/* 🔍 1개씩 검색해서 바코드/QR 추가 ('시리얼 넘버 입력' 위쪽) */}
+          <div className={styles.searchBoxSection}>
+            <div className={styles.sidebarTitle} style={{ marginBottom: '6px' }}>
+              <span>🔍 장비 검색 추가 (시리얼 · 제품명)</span>
+              <span style={{ fontSize: '11px', fontWeight: '600', color: loading ? '#2563eb' : '#64748b' }}>
+                {loading ? '조회 중...' : `전체 ${allEquipments.length}대`}
+              </span>
+            </div>
+
+            <div className={styles.searchInputWrap}>
+              <div className={styles.searchInputInner}>
+                <input
+                  type="text"
+                  className={styles.searchInput}
+                  placeholder="시리얼 일부 또는 제품명 일부 입력 (예: 2628, Rally Bar)"
+                  value={searchQuery}
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
+                    setSelectedSearchSerial(null);
+                  }}
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    className={styles.searchClearBtn}
+                    onClick={() => {
+                      setSearchQuery('');
+                      setSelectedSearchSerial(null);
+                      setLastCameraScanText('');
+                    }}
+                    title="검색어 지우기"
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsSearchCameraOpen(prev => !prev);
+                  setLastCameraScanText('');
+                }}
+                className={`${styles.btnCameraScan} ${isSearchCameraOpen ? styles.btnCameraScanActive : ''}`}
+                title="카메라로 바코드/QR 스캔하여 시리얼 입력"
+              >
+                {isSearchCameraOpen ? '✕ 닫기' : '📷 스캔'}
+              </button>
+            </div>
+
+            {/* 📷 인라인 카메라 바코드/QR 리더기 */}
+            {isSearchCameraOpen && (
+              <div className={styles.cameraPreviewBox}>
+                <video
+                  ref={searchVideoRef}
+                  playsInline
+                  muted
+                  autoPlay
+                  style={{
+                    width: '100%',
+                    height: '100%',
+                    objectFit: 'cover',
+                    transform: isSearchCameraMirrored ? 'scaleX(-1)' : 'none',
+                    display: searchCameraError ? 'none' : 'block'
+                  }}
+                />
+                <canvas ref={searchCanvasRef} style={{ display: 'none' }} />
+                <canvas ref={searchBarcodeCanvasRef} style={{ display: 'none' }} />
+
+                {searchCameraReady && !searchCameraError && (
+                  <button
+                    type="button"
+                    onClick={() => setIsSearchCameraMirrored(prev => !prev)}
+                    style={{
+                      position: 'absolute',
+                      top: '6px',
+                      right: '6px',
+                      zIndex: 4,
+                      border: '1px solid rgba(255,255,255,0.45)',
+                      background: isSearchCameraMirrored ? 'rgba(15, 118, 110, 0.85)' : 'rgba(15, 23, 42, 0.65)',
+                      color: '#ffffff',
+                      fontSize: '10.5px',
+                      fontWeight: '700',
+                      padding: '3px 7px',
+                      borderRadius: '6px',
+                      cursor: 'pointer'
+                    }}
+                    title="카메라 화면 좌우반전 전환 (바코드 인식에는 영향 없음)"
+                  >
+                    🪞 {isSearchCameraMirrored ? '좌우반전 ON' : '좌우반전 OFF'}
+                  </button>
+                )}
+
+                {searchCameraReady && !searchCameraError && (
+                  <div style={{
+                    position: 'absolute',
+                    width: '84%',
+                    height: '96px',
+                    border: '2.5px solid #34d399',
+                    borderRadius: '10px',
+                    boxShadow: '0 0 0 9999px rgba(15, 23, 42, 0.35)',
+                    pointerEvents: 'none',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center'
+                  }}>
+                    <div style={{ width: '90%', height: '2px', background: 'rgba(52, 211, 153, 0.9)', boxShadow: '0 0 6px rgba(255,255,255,0.6)' }} />
+                  </div>
+                )}
+
+                {!searchCameraReady && !searchCameraError && (
+                  <div style={{ position: 'absolute', color: '#e2e8f0', fontSize: '12px', fontWeight: '600' }}>
+                    📷 카메라 바코드 리더기 준비 중...
+                  </div>
+                )}
+
+                {searchCameraError && (
+                  <div style={{ padding: '12px', color: '#fecaca', fontSize: '12px', textAlign: 'center', lineHeight: '1.45' }}>
+                    ⚠️ {searchCameraError}
+                  </div>
+                )}
+
+                {lastCameraScanText && (
+                  <div style={{
+                    position: 'absolute',
+                    bottom: '6px',
+                    left: '8px',
+                    right: '8px',
+                    background: 'rgba(16, 185, 129, 0.92)',
+                    color: '#ffffff',
+                    fontSize: '11.5px',
+                    fontWeight: '800',
+                    padding: '4px 8px',
+                    borderRadius: '6px',
+                    textAlign: 'center',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap'
+                  }}>
+                    ✅ 인식됨: {lastCameraScanText}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* 검색 결과 목록 */}
+            {searchQuery.trim().length > 0 && (
+              searchResults.length > 0 ? (
+                <>
+                  <div style={{ fontSize: '11px', color: '#475569', marginTop: '6px', display: 'flex', justifyContent: 'space-between' }}>
+                    <span>검색 결과 {searchResults.length}건 (목록에서 선택 후 추가)</span>
+                    {searchResults.length > 50 && <span>상위 50건 표시</span>}
+                  </div>
+                  <div className={styles.searchResultsList}>
+                    {searchResults.slice(0, 50).map((item) => {
+                      const isSelected = selectedSearchSerial === item.serial;
+                      const barcodeItem = printQueue.find(q => q.serial === item.serial && q.type === 'barcode');
+                      const qrItem = printQueue.find(q => q.serial === item.serial && q.type === 'qr');
+
+                      return (
+                        <div
+                          key={item.serial}
+                          onClick={() => setSelectedSearchSerial(isSelected ? null : item.serial)}
+                          className={`${styles.searchResultItem} ${isSelected ? styles.searchResultItemSelected : ''}`}
+                        >
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', marginBottom: '2px' }}>
+                            <span style={{ fontSize: '12.5px', fontWeight: '800', color: '#0f172a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {item.name}
+                            </span>
+                            <span className={styles.cardLocation} style={{ flexShrink: 0 }}>
+                              {item.location || '본사'}
+                            </span>
+                          </div>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+                            <span style={{ fontSize: '11.5px', fontFamily: "'Roboto Mono', monospace", fontWeight: '700', color: '#334155' }}>
+                              S/N: {item.serial}
+                            </span>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedSearchSerial(item.serial);
+                                  addToQueue(item, 'barcode');
+                                }}
+                                className={styles.btnBarcodeAdd}
+                                style={{ padding: '2px 7px', fontSize: '11px' }}
+                              >
+                                {barcodeItem ? `+ 바코드 (${barcodeItem.qty})` : '+ 바코드'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedSearchSerial(item.serial);
+                                  addToQueue(item, 'qr');
+                                }}
+                                className={styles.btnQrAdd}
+                                style={{ padding: '2px 7px', fontSize: '11px' }}
+                              >
+                                {qrItem ? `+ QR (${qrItem.qty})` : '+ QR'}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* 선택된 항목 전용 빠른 추가 바 */}
+                  {selectedSearchItem && (
+                    <div className={styles.searchSelectedBar}>
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ fontSize: '11.5px', fontWeight: '800', color: '#1e3a8a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          선택됨: {selectedSearchItem.name}
+                        </div>
+                        <div style={{ fontSize: '11px', fontFamily: "'Roboto Mono', monospace", color: '#3b82f6', fontWeight: '600' }}>
+                          {selectedSearchItem.serial}
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', gap: '4px', flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          onClick={() => addToQueue(selectedSearchItem, 'barcode')}
+                          className={styles.btnBatchBarcode}
+                          style={{ padding: '5px 8px', fontSize: '11px', flex: 'none' }}
+                        >
+                          📊 바코드 추가
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => addToQueue(selectedSearchItem, 'qr')}
+                          className={styles.btnBatchQr}
+                          style={{ padding: '5px 8px', fontSize: '11px', flex: 'none' }}
+                        >
+                          📱 QR 추가
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div style={{ marginTop: '6px', padding: '8px 10px', background: '#ffffff', border: '1px dashed #cbd5e1', borderRadius: '6px', fontSize: '11.5px', color: '#64748b', textAlign: 'center', display: 'flex', flexDirection: 'column', gap: '6px', alignItems: 'center' }}>
+                  <span>일치하는 장비가 없습니다. 신규 장비는 아래 입력창을 이용해 주세요.</span>
+                  <button
+                    type="button"
+                    onClick={() => handleAppendSearchToTextarea(searchQuery)}
+                    style={{
+                      border: '1px solid #93c5fd',
+                      background: '#eff6ff',
+                      color: '#1d4ed8',
+                      borderRadius: '6px',
+                      padding: '4px 9px',
+                      fontSize: '11px',
+                      fontWeight: '700',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    + &quot;{searchQuery.trim()}&quot; 아래 입력창에 추가
+                  </button>
+                </div>
+              )
+            )}
+          </div>
+
           <div className={styles.sidebarHeader}>
             <div className={styles.sidebarTitle}>
               <span>📝 시리얼 넘버 입력 (줄바꿈 구분)</span>
@@ -905,22 +1302,68 @@ const LabelPrintPage = () => {
         {/* 우측 메인 뷰: 실물 미리보기 & 인쇄 영역 (A4 폼텍 vs 네모닉 80x80 1열) */}
         <main className={styles.rightMain}>
           <div className="label-sheet-wrapper">
-            {totalActualLabels === 0 && (
+            {totalActualLabels === 0 && paperFormat === 'nemonic_80' && (
               <div className="no-print" style={{ textAlign: 'center', padding: '80px 20px', background: '#ffffff', borderRadius: '12px', border: '1px solid #e2e8f0' }}>
                 <div style={{ fontSize: '48px', marginBottom: '16px' }}>🏷️</div>
                 <h3 style={{ fontSize: '18px', color: '#334155', marginBottom: '8px' }}>출력 대기열이 비어 있습니다</h3>
                 <p style={{ fontSize: '13px', color: '#64748b' }}>
-                  좌측 입력창에 시리얼 넘버를 입력하신 후<br />
-                  <strong>[📊 + 전체 바코드 추가]</strong> 또는 <strong>[📱 + 전체 QR 추가]</strong> 버튼을 누르시면<br />
-                  이곳에 실물 {paperFormat === 'a4_formtec' ? '폼텍 A4' : '네모닉 80×80mm'} 라벨지가 즉시 렌더링됩니다.
+                  좌측에서 장비를 검색하거나 시리얼 넘버를 입력하신 후<br />
+                  바코드 또는 QR을 추가하시면 이곳에 네모닉 80×80mm 라벨지가 즉시 렌더링됩니다.
                 </p>
               </div>
             )}
 
-            {/* ===== [A4 폼텍 LS-3510: 2열 5행 10칸 그리드] ===== */}
-            {paperFormat === 'a4_formtec' && Array.from({ length: totalPages }, (_, pageIdx) => {
-              const pageSlots = targetLabelList.slice(pageIdx * 10, (pageIdx + 1) * 10);
+            {/* ===== [A4 폼텍 LS-3510: 전체 10칸 미리 열어두고 클릭으로 시작 위치 설정] ===== */}
+            {paperFormat === 'a4_formtec' && (
+              <div
+                className="no-print"
+                style={{
+                  marginBottom: '12px',
+                  padding: '10px 14px',
+                  background: '#eff6ff',
+                  border: '1px solid #bfdbfe',
+                  borderRadius: '10px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '10px',
+                  flexWrap: 'wrap'
+                }}
+              >
+                <div style={{ fontSize: '12.5px', color: '#1e3a8a', fontWeight: '600' }}>
+                  💡 1페이지 칸(1~10번)을 <strong>직접 클릭</strong>하면 출력 시작 위치를 바로 설정할 수 있습니다.
+                  <span style={{ marginLeft: '8px', color: '#2563eb', fontWeight: '800' }}>
+                    (현재: {startSlotOffset + 1}번째 칸부터 시작{totalActualLabels === 0 ? ' · 좌측에서 장비를 추가해 주세요' : ''})
+                  </span>
+                </div>
+                {startSlotOffset > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setStartSlotOffset(0)}
+                    style={{
+                      border: '1px solid #93c5fd',
+                      background: '#ffffff',
+                      color: '#1d4ed8',
+                      borderRadius: '6px',
+                      padding: '4px 10px',
+                      fontSize: '11.5px',
+                      fontWeight: '700',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    1번째 칸으로 초기화
+                  </button>
+                )}
+              </div>
+            )}
+
+            {paperFormat === 'a4_formtec' && Array.from({ length: Math.max(1, totalPages) }, (_, pageIdx) => {
+              const rawPageSlots = targetLabelList.slice(pageIdx * 10, (pageIdx + 1) * 10);
+              const pageSlots = Array.from({ length: 10 }, (_, idx) => (
+                rawPageSlots[idx] || { isBlank: true, isTrailing: true, id: `empty_${pageIdx}_${idx}` }
+              ));
               const actualPageNum = pageIdx + 1;
+              const isFirstPage = pageIdx === 0;
 
               return (
                 <React.Fragment key={pageIdx}>
@@ -929,7 +1372,7 @@ const LabelPrintPage = () => {
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                       <span>📄 {actualPageNum}페이지</span>
                       <span style={{ fontSize: '11px', color: '#64748b', fontWeight: 'normal' }}>
-                        (슬롯 {pageIdx * 10 + 1} ~ {Math.min((pageIdx + 1) * 10, targetLabelList.length)}번째)
+                        (1~10번째 칸 전체 표시 · {isFirstPage ? `${startSlotOffset + 1}번째 칸부터 출력` : `슬롯 ${pageIdx * 10 + 1} ~ ${(pageIdx + 1) * 10}`})
                       </span>
                     </div>
                     <span style={{ fontSize: '11px', color: '#2563eb', fontWeight: '600' }}>
@@ -940,10 +1383,42 @@ const LabelPrintPage = () => {
                   {/* 10칸 그리드 페이지 */}
                   <div className="label-page">
                     {pageSlots.map((slot, slotIdx) => {
+                      const isStartSlot = isFirstPage && slotIdx === startSlotOffset;
+                      const isSkippedSlot = isFirstPage && slotIdx < startSlotOffset;
+                      const handleSelectStartSlot = isFirstPage ? () => setStartSlotOffset(slotIdx) : undefined;
+
                       if (slot.isBlank) {
+                        const blankClass = [
+                          'label-card',
+                          'blank-slot',
+                          isFirstPage ? 'clickable-slot' : '',
+                          isSkippedSlot ? 'blank-skipped' : '',
+                          isStartSlot ? 'blank-start' : ''
+                        ].filter(Boolean).join(' ');
+
                         return (
-                          <div key={slot.id || slotIdx} className="label-card blank-slot">
-                            <span>[빈 슬롯 (시작 위치 오프셋)]</span>
+                          <div
+                            key={slot.id || slotIdx}
+                            onClick={handleSelectStartSlot}
+                            className={blankClass}
+                            title={isFirstPage ? `클릭하면 ${slotIdx + 1}번째 칸부터 출력 시작` : ''}
+                          >
+                            <span style={{ fontSize: '13px', fontWeight: '800', color: isStartSlot ? '#1d4ed8' : '#475569' }}>
+                              {slotIdx + 1}번째 칸
+                            </span>
+                            {isStartSlot ? (
+                              <span style={{ fontSize: '11.5px', fontWeight: '700', color: '#2563eb' }}>
+                                ▶ 여기서부터 출력 시작
+                              </span>
+                            ) : isSkippedSlot ? (
+                              <span style={{ fontSize: '11px', color: '#64748b' }}>
+                                [건너뜀 · 클릭 시 여기서 시작]
+                              </span>
+                            ) : (
+                              <span style={{ fontSize: '11px', color: '#94a3b8' }}>
+                                {isFirstPage ? '빈 칸 (클릭하여 시작 위치 지정)' : '빈 칸'}
+                              </span>
+                            )}
                           </div>
                         );
                       }
@@ -959,7 +1434,9 @@ const LabelPrintPage = () => {
                         /* 📊 [A4 바코드 라벨 전용: 여백 최소화 & 글자/바코드 확대] */
                         <div
                           key={slot.uniqueKey || slotIdx}
-                          className="label-card label-barcode-card"
+                          onClick={handleSelectStartSlot}
+                          title={isFirstPage ? `클릭하면 ${slotIdx + 1}번째 칸부터 출력 시작` : ''}
+                          className={`label-card label-barcode-card ${isFirstPage ? 'clickable-slot' : ''}`}
                           style={{
                             width: '88.9mm',
                             height: '52mm',
@@ -972,6 +1449,11 @@ const LabelPrintPage = () => {
                             background: '#ffffff'
                           }}
                         >
+                          {isFirstPage && (
+                            <span className={`no-print slot-order-pill ${isStartSlot ? 'active' : ''}`}>
+                              {isStartSlot ? `▶ 시작 (${slotIdx + 1}번)` : `${slotIdx + 1}번부터 시작`}
+                            </span>
+                          )}
                           {/* 0. Logo and Header (9mm logo + 9pt text) */}
                           <div style={{ display: 'flex', alignItems: 'center', gap: '2mm', marginBottom: '2.5mm' }}>
                             <img
@@ -1031,7 +1513,9 @@ const LabelPrintPage = () => {
                         /* 📱 [A4 듀얼 QR 라벨 전용: 상하 안전 여백 확보 및 52mm 높이 초과 방지] */
                         <div
                           key={slot.uniqueKey || slotIdx}
-                          className="label-card label-qr-card"
+                          onClick={handleSelectStartSlot}
+                          title={isFirstPage ? `클릭하면 ${slotIdx + 1}번째 칸부터 출력 시작` : ''}
+                          className={`label-card label-qr-card ${isFirstPage ? 'clickable-slot' : ''}`}
                           style={{
                             width: '88.9mm',
                             height: '52mm',
@@ -1044,6 +1528,11 @@ const LabelPrintPage = () => {
                             background: '#ffffff'
                           }}
                         >
+                          {isFirstPage && (
+                            <span className={`no-print slot-order-pill ${isStartSlot ? 'active' : ''}`}>
+                              {isStartSlot ? `▶ 시작 (${slotIdx + 1}번)` : `${slotIdx + 1}번부터 시작`}
+                            </span>
+                          )}
                           {/* 0. 헤더: 회사명 & 연락처 */}
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid #cbd5e1', paddingBottom: '1.5px', marginBottom: '1px' }}>
                             <span style={{ fontSize: '9.5px', fontWeight: '800', color: '#1e293b' }}>

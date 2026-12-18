@@ -1,70 +1,5 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
-import jsQR from 'jsqr';
-import {
-  MultiFormatReader,
-  DecodeHintType,
-  BarcodeFormat,
-  BinaryBitmap,
-  HybridBinarizer,
-  HTMLCanvasElementLuminanceSource
-} from '@zxing/library';
-
-const SUPPORTED_NATIVE_FORMATS = [
-  'qr_code',
-  'code_128',
-  'code_39',
-  'code_93',
-  'ean_13',
-  'ean_8',
-  'upc_a',
-  'upc_e',
-  'itf',
-  'codabar',
-  'data_matrix'
-];
-
-const createZxingReader = () => {
-  const hints = new Map();
-  hints.set(DecodeHintType.POSSIBLE_FORMATS, [
-    BarcodeFormat.CODE_128,
-    BarcodeFormat.CODE_39,
-    BarcodeFormat.CODE_93,
-    BarcodeFormat.EAN_13,
-    BarcodeFormat.EAN_8,
-    BarcodeFormat.UPC_A,
-    BarcodeFormat.UPC_E,
-    BarcodeFormat.ITF,
-    BarcodeFormat.CODABAR,
-    BarcodeFormat.DATA_MATRIX,
-    BarcodeFormat.QR_CODE
-  ]);
-  hints.set(DecodeHintType.TRY_HARDER, true);
-  const reader = new MultiFormatReader();
-  reader.setHints(hints);
-  return reader;
-};
-
-const playBeep = (isSuccess = true) => {
-  try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.value = isSuccess ? 880 : 320;
-    gain.gain.value = 0.08;
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    setTimeout(() => {
-      try {
-        osc.stop();
-        ctx.close();
-      } catch (e) {}
-    }, isSuccess ? 110 : 180);
-  } catch (e) {}
-};
+import React, { useEffect, useState, useCallback } from 'react';
+import useCameraCodeScanner, { playScannerBeep } from '../hooks/useCameraCodeScanner';
 
 const QrCameraScannerModal = ({
   isOpen,
@@ -76,26 +11,9 @@ const QrCameraScannerModal = ({
   onProceed,
   onClose
 }) => {
-  const videoRef = useRef(null);
-  const canvasRef = useRef(null);
-  const barcodeCanvasRef = useRef(null);
-  const streamRef = useRef(null);
-  const scanTimerRef = useRef(null);
-  const isDecodingRef = useRef(false);
-  const zxingReaderRef = useRef(null);
-  const nativeDetectorRef = useRef(null);
-  const lastScanRef = useRef({ text: '', time: 0 });
-  const onScanRawRef = useRef(onScanRaw);
-
-  const [cameraError, setCameraError] = useState('');
-  const [cameraReady, setCameraReady] = useState(false);
   const [manualMode, setManualMode] = useState(null); // null(자동) | 'apply' | 'return'
   const [manualSerial, setManualSerial] = useState('');
   const [feedback, setFeedback] = useState(null); // { tone: 'success' | 'warning' | 'error', message: string }
-
-  useEffect(() => {
-    onScanRawRef.current = onScanRaw;
-  }, [onScanRaw]);
 
   // 잠긴 모드가 바뀌면 manualMode 동기화
   useEffect(() => {
@@ -104,207 +22,32 @@ const QrCameraScannerModal = ({
     }
   }, [lockedAction]);
 
-  const stopCamera = useCallback(() => {
-    if (scanTimerRef.current) {
-      clearInterval(scanTimerRef.current);
-      scanTimerRef.current = null;
-    }
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((track) => {
-        try { track.stop(); } catch (e) {}
-      });
-      streamRef.current = null;
-    }
-    setCameraReady(false);
-  }, []);
-
   const handleDecoded = useCallback((rawText) => {
-    const trimmed = (rawText || '').toString().trim();
-    if (!trimmed) return;
-
-    const now = Date.now();
-    if (lastScanRef.current.text === trimmed && now - lastScanRef.current.time < 2200) {
-      return;
-    }
-    lastScanRef.current = { text: trimmed, time: now };
-
-    const result = onScanRawRef.current?.(trimmed, lockedAction || manualMode);
+    const result = onScanRaw?.(rawText, lockedAction || manualMode);
     if (result) {
       setFeedback({ tone: result.tone || (result.ok ? 'success' : 'warning'), message: result.message });
-      playBeep(Boolean(result.ok));
+      playScannerBeep(Boolean(result.ok));
     }
-  }, [lockedAction, manualMode]);
+  }, [onScanRaw, lockedAction, manualMode]);
+
+  const {
+    videoRef,
+    canvasRef,
+    barcodeCanvasRef,
+    cameraReady,
+    cameraError,
+    resetLastScan
+  } = useCameraCodeScanner({
+    isOpen,
+    onDecode: handleDecoded,
+    cooldownMs: 2200
+  });
 
   useEffect(() => {
     if (!isOpen) {
-      stopCamera();
       setFeedback(null);
-      setCameraError('');
-      lastScanRef.current = { text: '', time: 0 };
-      return;
     }
-
-    let cancelled = false;
-
-    const startCamera = async () => {
-      setCameraError('');
-      setCameraReady(false);
-
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        setCameraError('이 브라우저에서는 카메라 접근을 지원하지 않습니다. (HTTPS 환경 필요)');
-        return;
-      }
-
-      try {
-        // ZXing 리더 및 네이티브 BarcodeDetector(지원 브라우저) 준비
-        if (!zxingReaderRef.current) {
-          zxingReaderRef.current = createZxingReader();
-        }
-        if (!nativeDetectorRef.current && typeof window !== 'undefined' && 'BarcodeDetector' in window) {
-          try {
-            const supported = typeof window.BarcodeDetector.getSupportedFormats === 'function'
-              ? await window.BarcodeDetector.getSupportedFormats()
-              : SUPPORTED_NATIVE_FORMATS;
-            const formats = SUPPORTED_NATIVE_FORMATS.filter((f) => supported.includes(f));
-            if (formats.length > 0) {
-              nativeDetectorRef.current = new window.BarcodeDetector({ formats });
-            }
-          } catch (e) {
-            nativeDetectorRef.current = null;
-          }
-        }
-
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: { ideal: 'environment' },
-            width: { ideal: 1920 },
-            height: { ideal: 1080 }
-          },
-          audio: false
-        });
-
-        if (cancelled) {
-          stream.getTracks().forEach((t) => t.stop());
-          return;
-        }
-
-        streamRef.current = stream;
-
-        // 1D 바코드 선명도 확보를 위해 연속 자동초점 요청 (지원 기기 전용)
-        try {
-          const videoTrack = stream.getVideoTracks()[0];
-          if (videoTrack && typeof videoTrack.applyConstraints === 'function') {
-            videoTrack.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
-          }
-        } catch (e) {}
-
-        const video = videoRef.current;
-        if (video) {
-          video.srcObject = stream;
-          video.setAttribute('playsinline', 'true');
-          await video.play();
-          setCameraReady(true);
-
-          scanTimerRef.current = setInterval(async () => {
-            if (isDecodingRef.current) return;
-            const v = videoRef.current;
-            const c = canvasRef.current;
-            const bc = barcodeCanvasRef.current;
-            if (!v || !c || !bc || v.readyState < 2 || v.videoWidth === 0 || v.videoHeight === 0) return;
-
-            isDecodingRef.current = true;
-            try {
-              // 1) 네이티브 BarcodeDetector (Chrome/Android 하드웨어 가속 QR + 1D 바코드)
-              if (nativeDetectorRef.current) {
-                try {
-                  const barcodes = await nativeDetectorRef.current.detect(v);
-                  if (barcodes && barcodes.length > 0 && barcodes[0].rawValue) {
-                    handleDecoded(barcodes[0].rawValue);
-                    return;
-                  }
-                } catch (e) {}
-              }
-
-              // 2) jsQR 전체 프레임 QR 디코딩 (iOS Safari 고속 QR 인식)
-              const qrWidth = Math.min(v.videoWidth, 640);
-              const qrScale = qrWidth / v.videoWidth;
-              const qrHeight = Math.round(v.videoHeight * qrScale);
-
-              if (c.width !== qrWidth || c.height !== qrHeight) {
-                c.width = qrWidth;
-                c.height = qrHeight;
-              }
-
-              const ctx = c.getContext('2d', { willReadFrequently: true });
-              if (ctx) {
-                ctx.drawImage(v, 0, 0, qrWidth, qrHeight);
-                try {
-                  const imageData = ctx.getImageData(0, 0, qrWidth, qrHeight);
-                  const code = jsQR(imageData.data, qrWidth, qrHeight, {
-                    inversionAttempts: 'dontInvert'
-                  });
-                  if (code && code.data) {
-                    handleDecoded(code.data);
-                    return;
-                  }
-                } catch (e) {}
-              }
-
-              // 3) ZXing 중앙 고해상도 영역 1D 바코드(CODE128/CODE39/EAN 등) + DataMatrix 디코딩 (iOS Safari 포함 전 브라우저 지원)
-              if (zxingReaderRef.current) {
-                const cropX = Math.round(v.videoWidth * 0.05);
-                const cropY = Math.round(v.videoHeight * 0.22);
-                const cropW = Math.round(v.videoWidth * 0.90);
-                const cropH = Math.round(v.videoHeight * 0.56);
-
-                const outW = Math.min(cropW, 960);
-                const outH = Math.round(cropH * (outW / cropW));
-
-                if (bc.width !== outW || bc.height !== outH) {
-                  bc.width = outW;
-                  bc.height = outH;
-                }
-
-                const bctx = bc.getContext('2d', { willReadFrequently: true });
-                if (bctx) {
-                  bctx.drawImage(v, cropX, cropY, cropW, cropH, 0, 0, outW, outH);
-                  try {
-                    const luminanceSource = new HTMLCanvasElementLuminanceSource(bc);
-                    const binaryBitmap = new BinaryBitmap(new HybridBinarizer(luminanceSource));
-                    const result = zxingReaderRef.current.decode(binaryBitmap);
-                    if (result && result.getText()) {
-                      handleDecoded(result.getText());
-                    }
-                  } catch (e) {
-                    // 프레임에 바코드가 없을 때 NotFoundException 발생 (정상)
-                  }
-                }
-              }
-            } finally {
-              isDecodingRef.current = false;
-            }
-          }, 160);
-        }
-      } catch (err) {
-        if (!cancelled) {
-          if (err?.name === 'NotAllowedError') {
-            setCameraError('카메라 권한이 거부되었습니다. 브라우저 설정에서 카메라 권한을 허용해주세요.');
-          } else if (err?.name === 'NotFoundError') {
-            setCameraError('사용 가능한 카메라를 찾을 수 없습니다.');
-          } else {
-            setCameraError(`카메라를 시작할 수 없습니다: ${err?.message || '알 수 없는 오류'}`);
-          }
-        }
-      }
-    };
-
-    startCamera();
-
-    return () => {
-      cancelled = true;
-      stopCamera();
-    };
-  }, [isOpen, stopCamera, handleDecoded]);
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -316,7 +59,7 @@ const QrCameraScannerModal = ({
     e.preventDefault();
     const cleaned = manualSerial.trim();
     if (!cleaned) return;
-    lastScanRef.current = { text: '', time: 0 };
+    resetLastScan();
     handleDecoded(cleaned);
     setManualSerial('');
   };
