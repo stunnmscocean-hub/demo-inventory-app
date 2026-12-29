@@ -60,7 +60,7 @@ const failAll = (message) => {
   worker = null;
 };
 
-const decodeInWorker = (imageData, max) => new Promise((resolve, reject) => {
+const decodeInWorker = (imageData, max, { deep = false, tryInvert = false } = {}) => new Promise((resolve, reject) => {
   if (!worker) {
     worker = new Worker(new URL('./scanner.worker.js', import.meta.url), { type: 'module' });
     worker.onmessage = ({ data }) => {
@@ -75,18 +75,19 @@ const decodeInWorker = (imageData, max) => new Promise((resolve, reject) => {
   const id = ++seq;
   pending.set(id, { resolve, reject });
   const wasmUrl = new URL(WASM_PATH, window.location.origin).href;
-  worker.postMessage({ id, imageData, wasmUrl, max }, [imageData.data.buffer]);
+  worker.postMessage({ id, imageData, wasmUrl, max, deep, tryInvert }, [imageData.data.buffer]);
 });
 
 /* 프레임(또는 중앙 영역)을 캔버스로 옮겨 Worker에서 디코딩하고, 좌표를 video 기준으로 환산 */
-const decodeFrame = async (video, canvas, multiScan) => {
+const decodeFrame = async (video, canvas, multiScan, opts = {}) => {
   const vw = video.videoWidth;
   const vh = video.videoHeight;
   const sx = multiScan ? 0 : Math.round(vw * 0.05);
   const sy = multiScan ? 0 : Math.round(vh * 0.22);
   const sw = vw - sx * 2;
   const sh = vh - sy * 2;
-  const scale = Math.min(1, (multiScan ? 1600 : 1000) / Math.max(sw, sh));
+  const maxDim = multiScan ? 1280 : 960;
+  const scale = Math.min(1, maxDim / Math.max(sw, sh));
   const w = Math.round(sw * scale);
   const h = Math.round(sh * scale);
   if (canvas.width !== w || canvas.height !== h) {
@@ -96,7 +97,11 @@ const decodeFrame = async (video, canvas, multiScan) => {
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   ctx.drawImage(video, sx, sy, sw, sh, 0, 0, w, h);
 
-  const results = await decodeInWorker(ctx.getImageData(0, 0, w, h), multiScan ? 32 : 4);
+  const results = await decodeInWorker(
+    ctx.getImageData(0, 0, w, h),
+    multiScan ? 16 : 4,
+    opts
+  );
   return results.map(({ text, position: p }) => {
     const pts = [p.topLeft, p.topRight, p.bottomRight, p.bottomLeft];
     const xs = pts.map((q) => q.x / scale + sx);
@@ -185,8 +190,13 @@ const useCameraCodeScanner = ({ isOpen, onDecode, onMultiDecode, multiScan = fal
         }
         if (cancelled) return;
 
+        // 네이티브 BarcodeDetector가 없는 환경(iOS Safari 등)은 720p로 받아 getImageData/WASM 속도 확보
         const stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+          video: {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: detector ? 1920 : 1280 },
+            height: { ideal: detector ? 1080 : 720 }
+          },
           audio: false
         });
         const video = videoRef.current;
@@ -229,7 +239,10 @@ const useCameraCodeScanner = ({ isOpen, onDecode, onMultiDecode, multiScan = fal
               }
               // 네이티브가 없거나 못 찾았을 때, 다중 모드에서는 4프레임마다 보강
               if (!found.size || (multiScan && tick % 4 === 0)) {
-                (await decodeFrame(video, canvas, multiScan)).forEach((d) => {
+                // Safari WASM 전용 경로: 평소엔 고속 패스, 3프레임마다 회전/전체포맷 정밀 패스, 9프레임마다 반전 패스
+                const deep = detector ? true : (tick % 3 === 0);
+                const tryInvert = detector ? false : (tick % 9 === 0);
+                (await decodeFrame(video, canvas, multiScan, { deep, tryInvert })).forEach((d) => {
                   const text = d.rawText.trim();
                   if (text && !found.has(text)) found.set(text, { ...d, rawText: text });
                 });
@@ -248,7 +261,9 @@ const useCameraCodeScanner = ({ isOpen, onDecode, onMultiDecode, multiScan = fal
             failures += 1;
             if (failures === 5 && alive()) setCameraError(`바코드 인식 모듈 오류: ${e.message}`);
           }
-          if (alive()) timerRef.current = setTimeout(loop, multiScan ? 120 : 100);
+          // 네이티브 미지원(Safari 등)은 이미 프레임 처리에 시간이 걸리므로 대기 시간을 줄여 회전율 향상
+          const delay = detector ? (multiScan ? 100 : 80) : 20;
+          if (alive()) timerRef.current = setTimeout(loop, delay);
         };
         loop();
       } catch (err) {
