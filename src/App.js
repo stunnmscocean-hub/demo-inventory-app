@@ -7,6 +7,7 @@ import MainPage from './pages/MainPage';
 import QrPrintPage from './pages/QrPrintPage';
 import LabelPrintPage from './pages/LabelPrintPage';
 import InventoryAuditPage from './pages/InventoryAuditPage';
+import ProductFinderPage from './pages/ProductFinderPage';
 import OAuthCallback from './components/OAuthCallback';
 import { readPendingQrParams, clearPendingQrParams } from './utils/dataCache';
 import './App.css';
@@ -103,6 +104,10 @@ function App() {
           <Route 
             path="/qr-print" 
             element={<QrPrintPage />} 
+          />
+          <Route 
+            path="/finder" 
+            element={<ProductFinderPage />} 
           />
           <Route 
             path="/audit" 

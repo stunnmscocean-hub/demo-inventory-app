@@ -2720,6 +2720,25 @@ const MainPage = ({ user, onLogout }) => {
             🏷️ 라벨 출력 (바코드/QR)
           </button>
           <button
+            onClick={() => window.location.href = '/finder'}
+            style={{
+              backgroundColor: '#0f766e',
+              color: '#ffffff',
+              border: 'none',
+              padding: '6px 12px',
+              borderRadius: '6px',
+              fontSize: '13px',
+              fontWeight: '700',
+              cursor: 'pointer',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '4px',
+              boxShadow: '0 2px 4px rgba(15, 118, 110, 0.2)'
+            }}
+          >
+            🔍 제품 찾기
+          </button>
+          <button
             onClick={() => window.location.href = '/audit'}
             style={{
               backgroundColor: '#2563eb',
@@ -3295,6 +3314,23 @@ const MainPage = ({ user, onLogout }) => {
                 : lockedQrAction === 'apply'
                   ? `📷 대여 스캔 (${selectedEquipments.length})`
                   : '📷 QR/바코드'}
+            </button>
+            <button
+              onClick={() => window.location.href = '/finder'}
+              style={{
+                backgroundColor: '#0f766e',
+                color: '#ffffff',
+                border: 'none',
+                borderRadius: '6px',
+                padding: '6px 12px',
+                fontSize: '13px',
+                fontWeight: '700',
+                cursor: 'pointer',
+                marginLeft: '8px',
+                whiteSpace: 'nowrap'
+              }}
+            >
+              🔍 제품 찾기
             </button>
             <button
               onClick={() => window.open('/label-print', '_blank')}

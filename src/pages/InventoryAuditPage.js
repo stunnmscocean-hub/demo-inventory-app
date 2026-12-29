@@ -708,6 +708,13 @@ const InventoryAuditPage = () => {
         <div className={styles.headerActions}>
           <button 
             className={styles.backBtn} 
+            onClick={() => navigate('/finder')}
+            style={{ backgroundColor: '#0f766e', color: '#ffffff', border: 'none' }}
+          >
+            🔍 제품 찾기
+          </button>
+          <button 
+            className={styles.backBtn} 
             onClick={() => window.open('/label-print', '_blank')}
             style={{ backgroundColor: '#4f46e5', color: '#ffffff', border: 'none' }}
           >

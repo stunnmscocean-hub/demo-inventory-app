@@ -1,74 +1,38 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
-import jsQR from 'jsqr';
-import {
-  MultiFormatReader,
-  DecodeHintType,
-  BarcodeFormat,
-  BinaryBitmap,
-  HybridBinarizer,
-  HTMLCanvasElementLuminanceSource
-} from '@zxing/library';
 
-const SUPPORTED_NATIVE_FORMATS = [
-  'qr_code',
-  'code_128',
-  'code_39',
-  'code_93',
-  'ean_13',
-  'ean_8',
-  'upc_a',
-  'upc_e',
-  'itf',
-  'codabar',
-  'data_matrix'
-];
+const NATIVE_FORMATS = ['qr_code', 'data_matrix', 'code_128', 'code_39', 'code_93', 'itf', 'codabar', 'ean_13', 'ean_8', 'upc_a', 'upc_e'];
+// 서브 경로에 배포한다면 이 경로를 맞춰주세요 (public/zxing_reader.wasm)
+const WASM_PATH = '/zxing_reader.wasm';
 
-const createZxingReader = () => {
-  const hints = new Map();
-  hints.set(DecodeHintType.POSSIBLE_FORMATS, [
-    BarcodeFormat.CODE_128,
-    BarcodeFormat.CODE_39,
-    BarcodeFormat.CODE_93,
-    BarcodeFormat.EAN_13,
-    BarcodeFormat.EAN_8,
-    BarcodeFormat.UPC_A,
-    BarcodeFormat.UPC_E,
-    BarcodeFormat.ITF,
-    BarcodeFormat.CODABAR,
-    BarcodeFormat.DATA_MATRIX,
-    BarcodeFormat.QR_CODE
-  ]);
-  hints.set(DecodeHintType.TRY_HARDER, true);
-  const reader = new MultiFormatReader();
-  reader.setHints(hints);
-  return reader;
+/* ---------- 비프음: AudioContext 1개를 재사용하고, 첫 터치에서 잠금 해제 (iOS) ---------- */
+let audioCtx = null;
+const getAudioCtx = () => {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return null;
+  if (!audioCtx) audioCtx = new AudioCtx();
+  if (audioCtx.state !== 'running') audioCtx.resume().catch(() => {});
+  return audioCtx;
 };
+if (typeof window !== 'undefined') {
+  window.addEventListener('pointerdown', () => { try { getAudioCtx(); } catch (e) {} }, true);
+}
 
 export const playScannerBeep = (isSuccess = true) => {
   try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    const ctx = getAudioCtx();
+    if (!ctx) return;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
-    osc.type = 'sine';
     osc.frequency.value = isSuccess ? 880 : 320;
     gain.gain.value = 0.08;
     osc.connect(gain);
     gain.connect(ctx.destination);
     osc.start();
-    setTimeout(() => {
-      try {
-        osc.stop();
-        ctx.close();
-      } catch (e) {}
-    }, isSuccess ? 110 : 180);
+    osc.stop(ctx.currentTime + (isSuccess ? 0.11 : 0.18));
   } catch (e) {}
 };
 
-/**
- * URL 형태의 QR 페이로드 또는 일반 바코드 문자열에서 시리얼 번호 추출
- */
+/** URL 형태의 QR 페이로드 또는 일반 바코드 문자열에서 시리얼 번호 추출 */
 export const extractSerialFromScannedCode = (rawText) => {
   const trimmed = (rawText || '').toString().trim();
   if (!trimmed) return '';
@@ -84,432 +48,225 @@ export const extractSerialFromScannedCode = (rawText) => {
   return trimmed;
 };
 
-const getQrBoundingBox = (loc, scaleX, scaleY) => {
-  if (!loc) return null;
-  const pts = [loc.topLeftCorner, loc.topRightCorner, loc.bottomLeftCorner, loc.bottomRightCorner].filter(Boolean);
-  if (pts.length === 0) return null;
-  const xs = pts.map((p) => p.x);
-  const ys = pts.map((p) => p.y);
-  const minX = Math.min(...xs);
-  const maxX = Math.max(...xs);
-  const minY = Math.min(...ys);
-  const maxY = Math.max(...ys);
-  return {
-    canvasRect: { x: minX, y: minY, width: Math.max(12, maxX - minX), height: Math.max(12, maxY - minY) },
-    videoRect: {
-      x: minX * scaleX,
-      y: minY * scaleY,
-      width: Math.max(16, (maxX - minX) * scaleX),
-      height: Math.max(16, (maxY - minY) * scaleY)
-    }
-  };
+/* ---------- 디코딩 Worker (앱 전체에서 1개) ---------- */
+let worker = null;
+let seq = 0;
+const pending = new Map();
+
+const failAll = (message) => {
+  pending.forEach(({ reject }) => reject(new Error(message)));
+  pending.clear();
+  if (worker) worker.terminate();
+  worker = null;
 };
 
-const getZxingBoundingBox = (points, offsetX, offsetY, scaleX, scaleY, fallbackW, fallbackH) => {
-  if (!points || points.length === 0) {
-    return {
-      canvasRect: { x: 0, y: 0, width: fallbackW, height: fallbackH },
-      videoRect: {
-        x: offsetX * scaleX,
-        y: offsetY * scaleY,
-        width: fallbackW * scaleX,
-        height: fallbackH * scaleY
-      }
+const decodeInWorker = (imageData, max) => new Promise((resolve, reject) => {
+  if (!worker) {
+    worker = new Worker(new URL('./scanner.worker.js', import.meta.url), { type: 'module' });
+    worker.onmessage = ({ data }) => {
+      const job = pending.get(data.id);
+      if (!job) return;
+      pending.delete(data.id);
+      if (data.error) job.reject(new Error(data.error));
+      else job.resolve(data.results);
     };
+    worker.onerror = () => failAll('스캐너 Worker 오류');
   }
-  const xs = points.map((p) => (typeof p.getX === 'function' ? p.getX() : p.x)).filter((n) => Number.isFinite(n));
-  const ys = points.map((p) => (typeof p.getY === 'function' ? p.getY() : p.y)).filter((n) => Number.isFinite(n));
-  if (xs.length === 0 || ys.length === 0) {
-    return {
-      canvasRect: { x: 0, y: 0, width: fallbackW, height: fallbackH },
-      videoRect: {
-        x: offsetX * scaleX,
-        y: offsetY * scaleY,
-        width: fallbackW * scaleX,
-        height: fallbackH * scaleY
-      }
-    };
-  }
-  const minX = Math.min(...xs);
-  const maxX = Math.max(...xs);
-  const minY = Math.min(...ys);
-  const maxY = Math.max(...ys);
-  const rawW = Math.max(24, maxX - minX);
-  // 1D 바코드의 두 포인트는 같은 Y 선상에 있으므로 시각적 박스 높이를 확보
-  const padH = (maxY - minY) < 16 ? Math.max(44, Math.round(rawW * 0.28)) : 16;
-  const rectX = Math.max(0, minX - 10);
-  const rectY = Math.max(0, minY - padH / 2);
-  const rectW = Math.min(fallbackW - rectX, rawW + 20);
-  const rectH = Math.min(fallbackH - rectY, (maxY - minY) + padH);
+  const id = ++seq;
+  pending.set(id, { resolve, reject });
+  const wasmUrl = new URL(WASM_PATH, window.location.origin).href;
+  worker.postMessage({ id, imageData, wasmUrl, max }, [imageData.data.buffer]);
+});
 
-  return {
-    canvasRect: { x: rectX, y: rectY, width: rectW, height: rectH },
-    videoRect: {
-      x: (offsetX + rectX) * scaleX,
-      y: (offsetY + rectY) * scaleY,
-      width: rectW * scaleX,
-      height: rectH * scaleY
+/* 프레임(또는 중앙 영역)을 캔버스로 옮겨 Worker에서 디코딩하고, 좌표를 video 기준으로 환산 */
+const decodeFrame = async (video, canvas, multiScan) => {
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  const sx = multiScan ? 0 : Math.round(vw * 0.05);
+  const sy = multiScan ? 0 : Math.round(vh * 0.22);
+  const sw = vw - sx * 2;
+  const sh = vh - sy * 2;
+  const scale = Math.min(1, (multiScan ? 1600 : 1000) / Math.max(sw, sh));
+  const w = Math.round(sw * scale);
+  const h = Math.round(sh * scale);
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(video, sx, sy, sw, sh, 0, 0, w, h);
+
+  const results = await decodeInWorker(ctx.getImageData(0, 0, w, h), multiScan ? 32 : 4);
+  return results.map(({ text, position: p }) => {
+    const pts = [p.topLeft, p.topRight, p.bottomRight, p.bottomLeft];
+    const xs = pts.map((q) => q.x / scale + sx);
+    const ys = pts.map((q) => q.y / scale + sy);
+    const x = Math.min(...xs);
+    const width = Math.max(24, Math.max(...xs) - x);
+    let y = Math.min(...ys);
+    let height = Math.max(...ys) - y;
+    if (height < 40) { // 1D는 박스가 납작할 수 있어 높이 확보
+      y -= (40 - height) / 2;
+      height = 40;
     }
-  };
+    return { rawText: text, rect: { x, y: Math.max(0, y), width, height }, videoWidth: vw, videoHeight: vh };
+  });
 };
 
-/**
- * 네이티브 BarcodeDetector + jsQR + ZXing 1D 바코드 하이브리드 카메라 스캐너 훅
- * multiScan: true 시 한 프레임 내 여러 바코드/QR을 동시 인식하고 좌표(rect)를 반환
- */
-const useCameraCodeScanner = ({
-  isOpen,
-  onDecode,
-  onMultiDecode,
-  multiScan = false,
-  cooldownMs = 2000
-}) => {
+const useCameraCodeScanner = ({ isOpen, onDecode, onMultiDecode, multiScan = false, cooldownMs = 2000 }) => {
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
-  const barcodeCanvasRef = useRef(null);
+  const barcodeCanvasRef = useRef(null); // 기존 페이지 호환용 (더 이상 사용 안 함)
   const streamRef = useRef(null);
-  const scanTimerRef = useRef(null);
-  const isDecodingRef = useRef(false);
-  const zxingReaderRef = useRef(null);
-  const nativeDetectorRef = useRef(null);
-  const lastScanMapRef = useRef(new Map());
-  const onDecodeRef = useRef(onDecode);
-  const onMultiDecodeRef = useRef(onMultiDecode);
+  const timerRef = useRef(null);
+  const lastSeenRef = useRef(new Map());
+  const callbacksRef = useRef({});
+  callbacksRef.current = { onDecode, onMultiDecode };
 
   const [cameraReady, setCameraReady] = useState(false);
   const [cameraError, setCameraError] = useState('');
+  const [visible, setVisible] = useState(() => !document.hidden);
 
   useEffect(() => {
-    onDecodeRef.current = onDecode;
-  }, [onDecode]);
-
-  useEffect(() => {
-    onMultiDecodeRef.current = onMultiDecode;
-  }, [onMultiDecode]);
+    const onChange = () => setVisible(!document.hidden);
+    document.addEventListener('visibilitychange', onChange);
+    return () => document.removeEventListener('visibilitychange', onChange);
+  }, []);
 
   const stopCamera = useCallback(() => {
-    if (scanTimerRef.current) {
-      clearInterval(scanTimerRef.current);
-      scanTimerRef.current = null;
-    }
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((track) => {
-        try { track.stop(); } catch (e) {}
-      });
-      streamRef.current = null;
-    }
+    clearTimeout(timerRef.current);
+    if (streamRef.current) streamRef.current.getTracks().forEach((t) => t.stop());
+    streamRef.current = null;
     setCameraReady(false);
   }, []);
 
-  const resetLastScan = useCallback(() => {
-    lastScanMapRef.current.clear();
-  }, []);
+  const resetLastScan = useCallback(() => lastSeenRef.current.clear(), []);
 
-  const emitDetections = useCallback((rawDetections) => {
-    if (!rawDetections || rawDetections.length === 0) return;
+  // 같은 코드가 화면에 계속 보이면 1번만 전달. cooldownMs 이상 사라졌다가 다시 보이면 재전달
+  const emit = useCallback((detections) => {
     const now = Date.now();
-    const freshDetections = [];
-
-    rawDetections.forEach((det) => {
-      const trimmed = (det.rawText || '').toString().trim();
-      if (!trimmed) return;
-      const lastTime = lastScanMapRef.current.get(trimmed) || 0;
-      if (now - lastTime < cooldownMs) return;
-      lastScanMapRef.current.set(trimmed, now);
-      freshDetections.push({ ...det, rawText: trimmed });
+    const fresh = detections.filter((d) => {
+      const last = lastSeenRef.current.get(d.rawText) || 0;
+      lastSeenRef.current.set(d.rawText, now);
+      return now - last >= cooldownMs;
     });
-
-    if (freshDetections.length === 0) return;
-
-    if (multiScan && onMultiDecodeRef.current) {
-      onMultiDecodeRef.current(freshDetections);
-    } else if (onDecodeRef.current) {
-      freshDetections.forEach((d) => onDecodeRef.current(d.rawText, d));
-    }
+    if (!fresh.length) return;
+    const { onDecode: one, onMultiDecode: many } = callbacksRef.current;
+    if (multiScan && many) many(fresh);
+    else if (one) fresh.forEach((d) => one(d.rawText, d));
   }, [cooldownMs, multiScan]);
+  const emitRef = useRef(emit);
+  emitRef.current = emit;
 
   useEffect(() => {
     if (!isOpen) {
-      stopCamera();
       setCameraError('');
-      lastScanMapRef.current.clear();
-      return;
+      lastSeenRef.current.clear();
+      return undefined;
     }
+    if (!visible) return undefined; // 백그라운드에서는 카메라 해제, 복귀 시 재시작
 
     let cancelled = false;
 
-    const startCamera = async () => {
+    const start = async () => {
       setCameraError('');
-      setCameraReady(false);
-
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      if (!navigator.mediaDevices?.getUserMedia) {
         setCameraError('이 브라우저에서는 카메라 접근을 지원하지 않습니다. (HTTPS 또는 localhost 환경 필요)');
         return;
       }
-
       try {
-        if (!zxingReaderRef.current) {
-          zxingReaderRef.current = createZxingReader();
-        }
-        if (!nativeDetectorRef.current && typeof window !== 'undefined' && 'BarcodeDetector' in window) {
+        let detector = null;
+        if ('BarcodeDetector' in window) {
           try {
-            const supported = typeof window.BarcodeDetector.getSupportedFormats === 'function'
-              ? await window.BarcodeDetector.getSupportedFormats()
-              : SUPPORTED_NATIVE_FORMATS;
-            const formats = SUPPORTED_NATIVE_FORMATS.filter((f) => supported.includes(f));
-            if (formats.length > 0) {
-              nativeDetectorRef.current = new window.BarcodeDetector({ formats });
-            }
-          } catch (e) {
-            nativeDetectorRef.current = null;
-          }
+            const supported = await window.BarcodeDetector.getSupportedFormats();
+            const formats = NATIVE_FORMATS.filter((f) => supported.includes(f));
+            if (formats.length) detector = new window.BarcodeDetector({ formats });
+          } catch (e) {}
         }
+        if (cancelled) return;
 
         const stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: { ideal: 'environment' },
-            width: { ideal: 1920 },
-            height: { ideal: 1080 }
-          },
+          video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
           audio: false
         });
-
-        if (cancelled) {
+        const video = videoRef.current;
+        if (cancelled || !video) {
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
-
         streamRef.current = stream;
+        stream.getVideoTracks()[0]?.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+        video.muted = true;
+        video.setAttribute('playsinline', 'true');
+        video.srcObject = stream;
+        await video.play();
 
-        try {
-          const videoTrack = stream.getVideoTracks()[0];
-          if (videoTrack && typeof videoTrack.applyConstraints === 'function') {
-            videoTrack.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
-          }
-        } catch (e) {}
+        const alive = () => !cancelled && streamRef.current === stream;
+        if (!alive()) return;
+        setCameraReady(true);
 
-        const video = videoRef.current;
-        if (video) {
-          video.srcObject = stream;
-          video.setAttribute('playsinline', 'true');
-          await video.play();
-          setCameraReady(true);
+        const canvas = canvasRef.current || document.createElement('canvas');
+        let tick = 0;
+        let failures = 0;
 
-          scanTimerRef.current = setInterval(async () => {
-            if (isDecodingRef.current) return;
-            const v = videoRef.current;
-            const c = canvasRef.current;
-            const bc = barcodeCanvasRef.current;
-            if (!v || !c || !bc || v.readyState < 2 || v.videoWidth === 0 || v.videoHeight === 0) return;
-
-            isDecodingRef.current = true;
-            try {
-              const videoW = v.videoWidth;
-              const videoH = v.videoHeight;
-
-              // 1) 네이티브 BarcodeDetector (한 프레임 다중 바코드 + 정확한 boundingBox 즉시 반환)
-              if (nativeDetectorRef.current) {
+        // setInterval 대신: 이전 프레임이 끝난 뒤에 다음 프레임 예약
+        const loop = async () => {
+          if (!alive()) return;
+          try {
+            if (video.readyState >= 2 && video.videoWidth) {
+              tick += 1;
+              const found = new Map();
+              if (detector) {
                 try {
-                  const barcodes = await nativeDetectorRef.current.detect(v);
-                  if (barcodes && barcodes.length > 0) {
-                    const nativeResults = [];
-                    const seenNative = new Set();
-                    barcodes.forEach((b) => {
-                      const txt = (b.rawValue || '').trim();
-                      if (!txt || seenNative.has(txt)) return;
-                      seenNative.add(txt);
-                      const box = b.boundingBox;
-                      nativeResults.push({
-                        rawText: txt,
-                        rect: box
-                          ? { x: box.x, y: box.y, width: box.width, height: box.height }
-                          : null,
-                        videoWidth: videoW,
-                        videoHeight: videoH
-                      });
-                    });
-                    if (nativeResults.length > 0) {
-                      emitDetections(nativeResults);
-                      return;
-                    }
-                  }
-                } catch (e) {}
-              }
-
-              // 2) Cross-browser 캔버스 다중/단일 디코딩 (iOS Safari 포함 전 브라우저)
-              const foundMap = new Map();
-
-              // 2-A) jsQR (다중 모드 시 감지된 QR 영역을 마스킹하며 반복 탐색)
-              const qrWidth = Math.min(videoW, multiScan ? 800 : 640);
-              const qrScale = qrWidth / videoW;
-              const qrHeight = Math.round(videoH * qrScale);
-              const qrToVideoX = videoW / qrWidth;
-              const qrToVideoY = videoH / qrHeight;
-
-              if (c.width !== qrWidth || c.height !== qrHeight) {
-                c.width = qrWidth;
-                c.height = qrHeight;
-              }
-
-              const ctx = c.getContext('2d', { willReadFrequently: true });
-              if (ctx) {
-                ctx.drawImage(v, 0, 0, qrWidth, qrHeight);
-                const maxQrPasses = multiScan ? 6 : 1;
-                for (let pass = 0; pass < maxQrPasses; pass++) {
-                  try {
-                    const imageData = ctx.getImageData(0, 0, qrWidth, qrHeight);
-                    const code = jsQR(imageData.data, qrWidth, qrHeight, {
-                      inversionAttempts: 'dontInvert'
-                    });
-                    if (!code || !code.data) break;
-                    const box = getQrBoundingBox(code.location, qrToVideoX, qrToVideoY);
-                    if (!foundMap.has(code.data)) {
-                      foundMap.set(code.data, {
-                        rawText: code.data,
-                        rect: box ? box.videoRect : null,
-                        videoWidth: videoW,
-                        videoHeight: videoH
-                      });
-                    }
-                    if (!multiScan || !box) break;
-                    ctx.fillStyle = '#ffffff';
-                    ctx.fillRect(
-                      Math.max(0, box.canvasRect.x - 8),
-                      Math.max(0, box.canvasRect.y - 8),
-                      box.canvasRect.width + 16,
-                      box.canvasRect.height + 16
-                    );
-                  } catch (e) {
-                    break;
-                  }
+                  (await detector.detect(video)).forEach((b) => {
+                    const text = (b.rawValue || '').trim();
+                    const { x, y, width, height } = b.boundingBox;
+                    if (text) found.set(text, { rawText: text, rect: { x, y, width, height }, videoWidth: video.videoWidth, videoHeight: video.videoHeight });
+                  });
+                } catch (e) {
+                  detector = null;
                 }
               }
-
-              if (!multiScan && foundMap.size > 0) {
-                emitDetections(Array.from(foundMap.values()));
-                return;
+              // 네이티브가 없거나 못 찾았을 때, 다중 모드에서는 4프레임마다 보강
+              if (!found.size || (multiScan && tick % 4 === 0)) {
+                (await decodeFrame(video, canvas, multiScan)).forEach((d) => {
+                  const text = d.rawText.trim();
+                  if (text && !found.has(text)) found.set(text, { ...d, rawText: text });
+                });
               }
-
-              // 2-B) ZXing 1D 바코드 (다중 모드 시 전체 + 상/중/하/좌/우 영역 스캔 및 마스킹)
-              if (zxingReaderRef.current) {
-                const regions = multiScan
-                  ? [
-                      { sx: 0, sy: 0, sw: videoW, sh: videoH, maxPasses: 4 },
-                      { sx: 0, sy: 0, sw: videoW, sh: Math.round(videoH * 0.42), maxPasses: 2 },
-                      { sx: 0, sy: Math.round(videoH * 0.29), sw: videoW, sh: Math.round(videoH * 0.42), maxPasses: 2 },
-                      { sx: 0, sy: Math.round(videoH * 0.58), sw: videoW, sh: Math.round(videoH * 0.42), maxPasses: 2 },
-                      { sx: 0, sy: 0, sw: Math.round(videoW * 0.55), sh: videoH, maxPasses: 1 },
-                      { sx: Math.round(videoW * 0.45), sy: 0, sw: Math.round(videoW * 0.55), sh: videoH, maxPasses: 1 }
-                    ]
-                  : [
-                      {
-                        sx: Math.round(videoW * 0.05),
-                        sy: Math.round(videoH * 0.22),
-                        sw: Math.round(videoW * 0.90),
-                        sh: Math.round(videoH * 0.56),
-                        maxPasses: 1
-                      }
-                    ];
-
-                for (const reg of regions) {
-                  const outW = Math.min(reg.sw, 960);
-                  const outH = Math.max(1, Math.round(reg.sh * (outW / reg.sw)));
-                  const zToVideoX = reg.sw / outW;
-                  const zToVideoY = reg.sh / outH;
-
-                  if (bc.width !== outW || bc.height !== outH) {
-                    bc.width = outW;
-                    bc.height = outH;
-                  }
-
-                  const bctx = bc.getContext('2d', { willReadFrequently: true });
-                  if (!bctx) continue;
-                  bctx.drawImage(v, reg.sx, reg.sy, reg.sw, reg.sh, 0, 0, outW, outH);
-
-                  for (let p = 0; p < reg.maxPasses; p++) {
-                    try {
-                      const luminanceSource = new HTMLCanvasElementLuminanceSource(bc);
-                      const binaryBitmap = new BinaryBitmap(new HybridBinarizer(luminanceSource));
-                      const result = zxingReaderRef.current.decode(binaryBitmap);
-                      const text = result && result.getText ? result.getText().trim() : '';
-                      if (!text) break;
-
-                      const offsetXInCanvas = reg.sx / zToVideoX;
-                      const offsetYInCanvas = reg.sy / zToVideoY;
-                      const box = getZxingBoundingBox(
-                        result.getResultPoints(),
-                        offsetXInCanvas,
-                        offsetYInCanvas,
-                        zToVideoX,
-                        zToVideoY,
-                        outW,
-                        outH
-                      );
-
-                      if (!foundMap.has(text)) {
-                        foundMap.set(text, {
-                          rawText: text,
-                          rect: box.videoRect,
-                          videoWidth: videoW,
-                          videoHeight: videoH
-                        });
-                      }
-
-                      if (!multiScan) break;
-                      bctx.fillStyle = '#ffffff';
-                      bctx.fillRect(
-                        Math.max(0, box.canvasRect.x - 10),
-                        Math.max(0, box.canvasRect.y - 10),
-                        box.canvasRect.width + 20,
-                        box.canvasRect.height + 20
-                      );
-                    } catch (e) {
-                      break;
-                    }
-                  }
-
-                  if (!multiScan && foundMap.size > 0) break;
-                }
+              failures = 0;
+              if (!alive()) return;
+              let list = [...found.values()];
+              if (!multiScan && list.length > 1) { // 단일 모드: 화면 중앙에 가장 가까운 1개
+                const dist = ({ rect: r }) => Math.hypot(r.x + r.width / 2 - video.videoWidth / 2, r.y + r.height / 2 - video.videoHeight / 2);
+                list = [list.sort((a, b) => dist(a) - dist(b))[0]];
               }
-
-              if (foundMap.size > 0) {
-                emitDetections(Array.from(foundMap.values()));
-              }
-            } finally {
-              isDecodingRef.current = false;
+              if (list.length) emitRef.current(list);
             }
-          }, multiScan ? 200 : 160);
-        }
-      } catch (err) {
-        if (!cancelled) {
-          if (err?.name === 'NotAllowedError') {
-            setCameraError('카메라 권한이 거부되었습니다. 브라우저 설정에서 카메라 권한을 허용해주세요.');
-          } else if (err?.name === 'NotFoundError') {
-            setCameraError('사용 가능한 카메라를 찾을 수 없습니다.');
-          } else {
-            setCameraError(`카메라를 시작할 수 없습니다: ${err?.message || '알 수 없는 오류'}`);
+          } catch (e) {
+            console.error('[scanner]', e);
+            failures += 1;
+            if (failures === 5 && alive()) setCameraError(`바코드 인식 모듈 오류: ${e.message}`);
           }
-        }
+          if (alive()) timerRef.current = setTimeout(loop, multiScan ? 120 : 100);
+        };
+        loop();
+      } catch (err) {
+        if (cancelled) return;
+        if (err?.name === 'NotAllowedError') setCameraError('카메라 권한이 거부되었습니다. 브라우저 설정에서 카메라 권한을 허용해주세요.');
+        else if (err?.name === 'NotFoundError') setCameraError('사용 가능한 카메라를 찾을 수 없습니다.');
+        else setCameraError(`카메라를 시작할 수 없습니다: ${err?.message || '알 수 없는 오류'}`);
       }
     };
 
-    startCamera();
-
+    start();
     return () => {
       cancelled = true;
       stopCamera();
     };
-  }, [isOpen, stopCamera, emitDetections, multiScan]);
+  }, [isOpen, visible, multiScan, stopCamera]);
 
-  return {
-    videoRef,
-    canvasRef,
-    barcodeCanvasRef,
-    cameraReady,
-    cameraError,
-    stopCamera,
-    resetLastScan
-  };
+  return { videoRef, canvasRef, barcodeCanvasRef, cameraReady, cameraError, stopCamera, resetLastScan };
 };
 
 export default useCameraCodeScanner;
