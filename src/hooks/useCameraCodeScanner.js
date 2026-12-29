@@ -60,7 +60,7 @@ const failAll = (message) => {
   worker = null;
 };
 
-const decodeInWorker = (imageData, max, { deep = false, tryInvert = false } = {}) => new Promise((resolve, reject) => {
+const decodeInWorker = (imageData, max, { deep = false } = {}) => new Promise((resolve, reject) => {
   if (!worker) {
     worker = new Worker(new URL('./scanner.worker.js', import.meta.url), { type: 'module' });
     worker.onmessage = ({ data }) => {
@@ -75,7 +75,7 @@ const decodeInWorker = (imageData, max, { deep = false, tryInvert = false } = {}
   const id = ++seq;
   pending.set(id, { resolve, reject });
   const wasmUrl = new URL(WASM_PATH, window.location.origin).href;
-  worker.postMessage({ id, imageData, wasmUrl, max, deep, tryInvert }, [imageData.data.buffer]);
+  worker.postMessage({ id, imageData, wasmUrl, max, deep }, [imageData.data.buffer]);
 });
 
 /* 프레임(또는 중앙 영역)을 캔버스로 옮겨 Worker에서 디코딩하고, 좌표를 video 기준으로 환산 */
@@ -86,7 +86,10 @@ const decodeFrame = async (video, canvas, multiScan, opts = {}) => {
   const sy = multiScan ? 0 : Math.round(vh * 0.22);
   const sw = vw - sx * 2;
   const sh = vh - sy * 2;
-  const maxDim = multiScan ? 1280 : 960;
+  // 빠른 패스만 축소해 속도를 확보하고, 정밀 패스는 큰 해상도를 유지해 작은 시리얼 라벨 디테일 보존
+  const maxDim = opts.deep
+    ? (multiScan ? 1600 : 1200)
+    : (multiScan ? 1024 : 800);
   const scale = Math.min(1, maxDim / Math.max(sw, sh));
   const w = Math.round(sw * scale);
   const h = Math.round(sh * scale);
@@ -190,13 +193,9 @@ const useCameraCodeScanner = ({ isOpen, onDecode, onMultiDecode, multiScan = fal
         }
         if (cancelled) return;
 
-        // 네이티브 BarcodeDetector가 없는 환경(iOS Safari 등)은 720p로 받아 getImageData/WASM 속도 확보
+        // 원본 디테일 보존을 위해 카메라는 항상 1920x1080 요청 (빠른 패스만 캔버스에서 축소)
         const stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: { ideal: 'environment' },
-            width: { ideal: detector ? 1920 : 1280 },
-            height: { ideal: detector ? 1080 : 720 }
-          },
+          video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
           audio: false
         });
         const video = videoRef.current;
@@ -217,6 +216,7 @@ const useCameraCodeScanner = ({ isOpen, onDecode, onMultiDecode, multiScan = fal
 
         const canvas = canvasRef.current || document.createElement('canvas');
         let tick = 0;
+        let wasmTick = 0;
         let failures = 0;
 
         // setInterval 대신: 이전 프레임이 끝난 뒤에 다음 프레임 예약
@@ -239,10 +239,10 @@ const useCameraCodeScanner = ({ isOpen, onDecode, onMultiDecode, multiScan = fal
               }
               // 네이티브가 없거나 못 찾았을 때, 다중 모드에서는 4프레임마다 보강
               if (!found.size || (multiScan && tick % 4 === 0)) {
-                // Safari WASM 전용 경로: 평소엔 고속 패스, 3프레임마다 회전/전체포맷 정밀 패스, 9프레임마다 반전 패스
-                const deep = detector ? true : (tick % 3 === 0);
-                const tryInvert = detector ? false : (tick % 9 === 0);
-                (await decodeFrame(video, canvas, multiScan, { deep, tryInvert })).forEach((d) => {
+                wasmTick += 1;
+                // wasm 호출 횟수를 별도로 세어, Safari에서도 정확히 3회 중 1회는 정밀 패스(고해상도·회전·전체포맷) 실행
+                const deep = detector ? true : (wasmTick % 3 === 0);
+                (await decodeFrame(video, canvas, multiScan, { deep })).forEach((d) => {
                   const text = d.rawText.trim();
                   if (text && !found.has(text)) found.set(text, { ...d, rawText: text });
                 });

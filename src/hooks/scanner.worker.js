@@ -3,11 +3,11 @@ import { prepareZXingModule, readBarcodes } from 'zxing-wasm/reader';
 
 // 일반 프레임용 핵심 포맷 (로지텍 박스 및 자체 출력 라벨 중심)
 const CORE_FORMATS = ['QRCode', 'Code128', 'Code39Std', 'EAN13', 'UPCA'];
-// 정밀 프레임용 전체 포맷 (회전·반전·희귀 포맷 보강)
+// 정밀 프레임용 전체 포맷 (회전·다운스케일·DataMatrix 등 희귀 포맷 보강)
 const ALL_FORMATS = ['QRCode', 'DataMatrix', 'Code128', 'Code39Std', 'Code93', 'ITF', 'Codabar', 'EAN13', 'EAN8', 'UPCA', 'UPCE'];
 let prepared = false;
 
-self.onmessage = async ({ data: { id, imageData, wasmUrl, max, deep, tryInvert } }) => {
+self.onmessage = async ({ data: { id, imageData, wasmUrl, max, deep } }) => {
   try {
     if (!prepared) {
       prepareZXingModule({
@@ -19,7 +19,7 @@ self.onmessage = async ({ data: { id, imageData, wasmUrl, max, deep, tryInvert }
       formats: deep ? ALL_FORMATS : CORE_FORMATS,
       tryHarder: Boolean(deep),
       tryRotate: Boolean(deep),
-      tryInvert: Boolean(tryInvert),
+      tryInvert: false, // 흰 바탕 라벨 전용 (반전 패스 끊김 제거)
       tryDownscale: Boolean(deep),
       textMode: 'Plain',
       maxNumberOfSymbols: max
