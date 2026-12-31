@@ -1,9 +1,90 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef, useLayoutEffect } from 'react';
 import { getEquipmentData } from '../services/api';
 import { getForceCacheData, setCacheData, CACHE_KEYS } from '../utils/dataCache';
 import useCameraCodeScanner, { playScannerBeep, extractSerialFromScannedCode } from '../hooks/useCameraCodeScanner';
 import BarcodeSvg from '../components/BarcodeSvg';
 import styles from './LabelPrintPage.module.css';
+
+// 칸 너비와 실제 글자 폭을 측정해 넘치면 폰트 크기를 자동으로 축소하는 시리얼 라인
+const AutoFitSerialLine = ({ serial, formatSerial, maxFontPt = 25, minFontPt = 7, highlightAlpha }) => {
+  const containerRef = useRef(null);
+  const valueRef = useRef(null);
+  const prefixRef = useRef(null);
+  const [fontPt, setFontPt] = useState(maxFontPt);
+
+  useLayoutEffect(() => {
+    const container = containerRef.current;
+    const valueEl = valueRef.current;
+    const prefixEl = prefixRef.current;
+    if (!container || !valueEl || !prefixEl) return;
+
+    const maxWidth = container.clientWidth;
+    if (!maxWidth) return;
+
+    const applySize = (pt) => {
+      const prefixPt = pt < 14 ? Math.max(6, Number((pt * 0.72).toFixed(1))) : 11;
+      prefixEl.style.fontSize = `${prefixPt}pt`;
+      valueEl.style.fontSize = `${pt}pt`;
+    };
+
+    // 1) 최대 폰트로 먼저 측정
+    let nextPt = maxFontPt;
+    applySize(nextPt);
+
+    const getUsedWidth = () => prefixEl.getBoundingClientRect().width + valueEl.getBoundingClientRect().width;
+    let usedWidth = getUsedWidth();
+
+    if (usedWidth > maxWidth) {
+      // 2) 비례 추정치로 1차 축소 (안전 여유 98%)
+      const ratio = (maxWidth / usedWidth) * 0.98;
+      nextPt = Math.max(minFontPt, Math.floor(maxFontPt * ratio * 2) / 2);
+      applySize(nextPt);
+
+      // 3) 여전히 넘치면 0.5pt 단위로 미세 축소
+      let guard = 0;
+      while (getUsedWidth() > maxWidth && nextPt > minFontPt && guard < 40) {
+        nextPt = Math.max(minFontPt, Number((nextPt - 0.5).toFixed(1)));
+        applySize(nextPt);
+        guard += 1;
+      }
+    }
+
+    setFontPt(nextPt);
+  }, [serial, maxFontPt, minFontPt, highlightAlpha]);
+
+  const prefixPt = fontPt < 14 ? Math.max(6, Number((fontPt * 0.72).toFixed(1))) : 11;
+
+  return (
+    <div
+      ref={containerRef}
+      style={{
+        width: '100%',
+        color: '#000000',
+        fontWeight: '800',
+        lineHeight: '1.05',
+        letterSpacing: '-0.5px',
+        marginBottom: '0',
+        display: 'flex',
+        alignItems: 'baseline',
+        whiteSpace: 'nowrap',
+        overflow: 'hidden'
+      }}
+    >
+      <span
+        ref={prefixRef}
+        style={{ fontSize: `${prefixPt}pt`, fontWeight: '600', letterSpacing: '0', flexShrink: 0 }}
+      >
+        S/N:&nbsp;
+      </span>
+      <span
+        ref={valueRef}
+        style={{ fontSize: `${fontPt}pt`, display: 'inline-block', flexShrink: 0 }}
+      >
+        {formatSerial(serial)}
+      </span>
+    </div>
+  );
+};
 
 const LabelPrintPage = () => {
   const [domain, setDomain] = useState('https://demodevice.kr');
@@ -1481,23 +1562,14 @@ const LabelPrintPage = () => {
                             {name}
                           </div>
 
-                          {/* 2. Serial Number (S/N: 11pt + 시리얼 25pt 확대, 바코드와 줄 여백 제거) */}
-                          <div style={{
-                            fontSize: '25pt',
-                            color: '#000000',
-                            fontWeight: '800',
-                            lineHeight: '1.05',
-                            letterSpacing: '-0.5px',
-                            marginBottom: '0',
-                            display: 'flex',
-                            alignItems: 'baseline',
-                            whiteSpace: 'nowrap',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis'
-                          }}>
-                            <span style={{ fontSize: '11pt', fontWeight: '600', letterSpacing: '0' }}>S/N:&nbsp;</span>
-                            {formatSerial(serial)}
-                          </div>
+                          {/* 2. Serial Number (칸 너비 기준 자동 폰트 축소: 기본 25pt → 넘치면 자동 축소) */}
+                          <AutoFitSerialLine
+                            serial={serial}
+                            formatSerial={formatSerial}
+                            maxFontPt={25}
+                            minFontPt={7}
+                            highlightAlpha={highlightAlpha}
+                          />
 
                           {/* 3. Barcode (Left-aligned, height 52px, barWidth 1.25, 여백 제거) */}
                           <div style={{ marginTop: '0', marginBottom: '1mm', display: 'flex', justifyContent: 'flex-start' }}>
@@ -1663,23 +1735,14 @@ const LabelPrintPage = () => {
                           {name}
                         </div>
 
-                        {/* 2. Serial Number (S/N: 11pt + 시리얼 25pt 확대, 바코드와 줄 여백 제거) */}
-                        <div style={{
-                          fontSize: '25pt',
-                          color: '#000000',
-                          fontWeight: '800',
-                          lineHeight: '1.05',
-                          letterSpacing: '-0.5px',
-                          marginBottom: '0',
-                          display: 'flex',
-                          alignItems: 'baseline',
-                          whiteSpace: 'nowrap',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis'
-                        }}>
-                          <span style={{ fontSize: '11pt', fontWeight: '600', letterSpacing: '0' }}>S/N:&nbsp;</span>
-                          {formatSerial(serial)}
-                        </div>
+                        {/* 2. Serial Number (칸 너비 기준 자동 폰트 축소: 기본 25pt → 넘치면 자동 축소) */}
+                        <AutoFitSerialLine
+                          serial={serial}
+                          formatSerial={formatSerial}
+                          maxFontPt={25}
+                          minFontPt={7}
+                          highlightAlpha={highlightAlpha}
+                        />
 
                         {/* 3. Barcode (Left-aligned, height 66px, barWidth 1.65, 여백 제거) */}
                         <div style={{ marginTop: '0', marginBottom: '1.5mm', display: 'flex', justifyContent: 'flex-start' }}>
